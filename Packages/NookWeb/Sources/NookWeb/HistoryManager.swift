@@ -44,7 +44,20 @@ public final class HistoryManager {
 
     public func switchProfile(_ profileId: UUID?) { currentProfileId = profileId }
 
+    @ObservationIgnored private var acceptingWrites = true
+
+    /// Ignore late navigation callbacks after quit is confirmed.
+    public func stopRecordingForQuit() { acceptingWrites = false }
+
+    /// Also used before the first navigation when a previous quit was interrupted.
+    public func clearAllForQuit() async throws {
+        await pendingWrite?.value
+        try await storeTask.value.clearAll()
+        try await pageText?.eraseFiles()
+    }
+
     private func enqueue(_ operation: @escaping @Sendable (HistoryStore) async -> Void) {
+        guard acceptingWrites else { return }
         let previous = pendingWrite
         let storeTask = storeTask
         pendingWrite = Task {
@@ -290,6 +303,13 @@ actor HistoryStore {
         let hosts = AutofillRanking.aggregate(entries.map { ($0.url, $0.visitCount, $0.lastVisited) })
         autofillCache = AutofillIndex(profile: profile, built: Date(), hosts: hosts)
         return hosts
+    }
+
+    func clearAll() throws {
+        // No date predicate. Imported visits can have timestamps in the future.
+        try modelContext.delete(model: HistoryEntity.self)
+        try modelContext.save()
+        autofillCache = nil
     }
 
     func clear(days: Int, profile: UUID?) {

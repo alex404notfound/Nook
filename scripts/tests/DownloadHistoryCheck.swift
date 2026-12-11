@@ -11,7 +11,7 @@ struct DownloadHistoryCheck {
                          size: 1, renamedFrom: nil, profileID: profile, isCompleted: done, isPrivate: isPrivate)
     }
 
-    static func main() {
+    static func main() async throws {
         // A private-window (or Agent space) download never reaches the file.
         let kept = DownloadHistoryStore.records(from: [snap("/a", 0), snap("/p", 1, isPrivate: true)])
         precondition(kept.map(\.path) == ["/a"], "private download persisted")
@@ -40,6 +40,19 @@ struct DownloadHistoryCheck {
         let old = #"[{"originalURL":"https:\/\/a.com\/x","path":"\/x","date":0}]"#.data(using: .utf8)!
         let decoded = try? JSONDecoder().decode([DownloadRecord].self, from: old)
         precondition(decoded?.first?.profileID == nil && decoded?.count == 1, "old record failed to decode")
+
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("keep.pdf")
+        let history = folder.appendingPathComponent("Downloads.json")
+        try Data([42]).write(to: file)
+        DownloadHistoryStore.save([snap(file.path, 0)], to: history)
+        try await DownloadHistoryStore.clear(at: history)
+        precondition(!FileManager.default.fileExists(atPath: history.path))
+        try await DownloadHistoryStore.clear(at: history)
+        let contents = try Data(contentsOf: file)
+        precondition(contents == Data([42]))
 
         print("DownloadHistoryCheck passed")
     }

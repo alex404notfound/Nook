@@ -23,6 +23,10 @@ final class ExternalMiniWindowManager {
         self.browserManager = browserManager
     }
 
+    func closeForQuit() {
+        for controller in Array(controllers.values) { controller.close() }
+    }
+
     /// A link from another app, in the data store of the last regular window's space.
     /// A private window never takes it.
     func present(url: URL) {

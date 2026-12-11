@@ -36,6 +36,7 @@ public final class Profile: NSObject, Identifiable {
     public var cookieCount: Int { cachedCookieCount }
     public var hasStoredData: Bool { cachedCookieCount > 0 || cachedRecordCount > 0 }
 
+    @ObservationIgnored private var stoppedSavingCookies = false
     @ObservationIgnored private var sessionCookieSave: Task<Void, Never>?
     @ObservationIgnored private var savedSessionCookies: Data?
 
@@ -163,27 +164,27 @@ public final class Profile: NSObject, Identifiable {
 /// sites like App Store Connect. Each space saves its session cookies on change and restores them
 /// before its first page loads, as Chrome does with session restore.
 extension Profile: WKHTTPCookieStoreObserver {
-    private var sessionCookiesURL: URL {
+    public static func sessionCookiesURL(for id: UUID) -> URL {
         TabsController.defaultDirectory.deletingLastPathComponent()
             .appendingPathComponent("SessionCookies", isDirectory: true)
             .appendingPathComponent("\(id.uuidString).plist")
     }
 
-    /// Queued on the store's connection ahead of any load, so the first page already sends them.
     fileprivate func restoreSessionCookies() {
-        guard let data = try? Data(contentsOf: sessionCookiesURL),
-              let list = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [[String: Any]]
-        else { return }
-        savedSessionCookies = data
-        for properties in list {
-            let keyed = Dictionary(uniqueKeysWithValues: properties.map { (HTTPCookiePropertyKey($0.key), $0.value) })
-            if let cookie = HTTPCookie(properties: keyed) {
-                dataStore.httpCookieStore.setCookie(cookie)
-            }
-        }
+        let url = Self.sessionCookiesURL(for: id)
+        guard let cookies = try? SessionCookieArchive.read(url), !cookies.isEmpty else { return }
+        savedSessionCookies = try? SessionCookieArchive.encode(cookies)
+        for cookie in cookies { dataStore.httpCookieStore.setCookie(cookie) }
+    }
+
+    func stopSavingCookiesForQuit() {
+        stoppedSavingCookies = true
+        sessionCookieSave?.cancel()
+        dataStore.httpCookieStore.remove(self)
     }
 
     public func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
+        guard !stoppedSavingCookies else { return }
         sessionCookieSave?.cancel()
         sessionCookieSave = Task { [weak self] in
             try? await Task.sleep(for: .seconds(1))
@@ -195,23 +196,10 @@ extension Profile: WKHTTPCookieStoreObserver {
     }
 
     private func writeSessionCookies(_ cookies: [HTTPCookie]) {
-        let url = sessionCookiesURL
-        guard !cookies.isEmpty else {
-            if savedSessionCookies != nil { try? FileManager.default.removeItem(at: url) }
-            savedSessionCookies = nil
-            return
-        }
-        let list = cookies.compactMap { cookie in
-            cookie.properties.map { Dictionary(uniqueKeysWithValues: $0.map { ($0.key.rawValue, $0.value) }) }
-        }
-        guard let data = try? PropertyListSerialization.data(fromPropertyList: list, format: .binary, options: 0),
-              data != savedSessionCookies
-        else { return }
         do {
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try data.write(to: url, options: [.atomic])
-            // Login tokens: owner only.
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            let data = cookies.isEmpty ? nil : try SessionCookieArchive.encode(cookies)
+            guard data != savedSessionCookies else { return }
+            try SessionCookieArchive.write(data, to: Self.sessionCookiesURL(for: id))
             savedSessionCookies = data
         } catch {
             Logger(subsystem: Bundle.main.bundleIdentifier ?? "Nook", category: "Tabs")

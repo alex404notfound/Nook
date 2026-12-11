@@ -65,10 +65,18 @@ public actor HistoryTextIndex {
 
     /// Closes and removes the file.
     public func erase() {
+        try? eraseFiles()
+    }
+
+    func eraseFiles() throws {
         if let db { sqlite3_close_v2(db) }
         db = nil
         for suffix in ["", "-journal", "-wal", "-shm"] {
-            try? FileManager.default.removeItem(at: URL(fileURLWithPath: fileURL.path + suffix))
+            do {
+                try FileManager.default.removeItem(at: URL(fileURLWithPath: fileURL.path + suffix))
+            } catch CocoaError.fileNoSuchFile {
+                continue
+            }
         }
     }
 

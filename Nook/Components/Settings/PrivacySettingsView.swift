@@ -20,6 +20,7 @@ struct PrivacySettingsView: View {
     @ObservedObject var cookieManager: CookieManager
     @ObservedObject var cacheManager: CacheManager
     @State private var isClearing = false
+    @State private var editingExceptions = false
 
     init(cookieManager: CookieManager, cacheManager: CacheManager) {
         self.cookieManager = cookieManager
@@ -63,6 +64,33 @@ struct PrivacySettingsView: View {
                 .onChange(of: nookSettings.searchPageTextInHistory) { _, enabled in
                     if !enabled { browserManager.historyManager.erasePageText() }
                 }
+            }
+
+            Section {
+                settingToggle(
+                    "Clear browsing data when Nook quits",
+                    detail: "Applies to all regular Spaces. Clearing cookies can sign you out of sites you haven’t added as exceptions.",
+                    isOn: $settings.clearOnQuit.enabled
+                )
+                .disabled(!settings.clearOnQuit.hasAnyCategory)
+                Toggle("Browsing history", isOn: $settings.clearOnQuit.history)
+                Toggle("Cookies and site data", isOn: $settings.clearOnQuit.siteData)
+                LabeledContent("Sites to keep (\(settings.clearOnQuit.exceptions.count))") {
+                    Button("Manage Exceptions…") { editingExceptions = true }
+                }
+                Toggle("Cached files and pages", isOn: $settings.clearOnQuit.cache)
+                Toggle("Download history", isOn: $settings.clearOnQuit.downloads)
+            } header: {
+                Text("Clear on Quit")
+            } footer: {
+                if !settings.clearOnQuit.hasAnyCategory {
+                    Text("Choose at least one category to enable automatic clearing.")
+                } else {
+                    Text("Exceptions keep only cookies and site data. Bookmarks, passwords, downloaded files and open tabs stay. Reloading tabs may create new history and site data.")
+                }
+            }
+            .sheet(isPresented: $editingExceptions) {
+                SiteExceptionEditor(tabs: browserManager.tabs, saved: $settings.clearOnQuit.exceptions)
             }
 
             Section {

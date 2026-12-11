@@ -44,7 +44,8 @@ struct HistoryRegression {
         precondition(otherEntries.entries.count == 601, "Clearing one profile must preserve another")
         let stale = now.addingTimeInterval(-Double(HistoryManager.retentionDays + 1) * 86_400)
         await store.addVisits([HistoryVisit(url: URL(string: "https://stale.example")!, title: "Stale", timestamp: stale, tabId: nil, profileId: other)])
-        let manager = await MainActor.run { HistoryManager(context: ModelContext(container), profileId: profile) }
+        let index = url.appendingPathExtension("sqlite")
+        let manager = await MainActor.run { HistoryManager(context: ModelContext(container), profileId: profile, pageTextURL: index) }
         manager.addVisit(url: URL(string: "https://queued.example")!, title: "Queued", tabId: nil)
         let queued = await manager.searchHistory(query: "queued")
         precondition(queued.count == 1, "Reads must wait for queued writes")
@@ -53,6 +54,21 @@ struct HistoryRegression {
         manager.addVisit(url: URL(string: "https://private.example")!, title: "Private", tabId: nil, isEphemeral: true)
         let privateRows = await manager.searchHistory(query: "private.example")
         precondition(privateRows.isEmpty)
+        manager.importVisits([HistoryVisit(url: legacy, title: "Untagged", timestamp: now, tabId: nil, profileId: nil)])
+        manager.recordPageText(url: legacy, title: "Legacy", body: "findable")
+        _ = await manager.getHistory() // Wait for the queued page-text capture before checking the seed.
+        let matches = await manager.searchPageText(query: "findable", limit: 1)
+        precondition(!matches.isEmpty && FileManager.default.fileExists(atPath: index.path))
+        manager.addVisit(url: legacy, title: "Pending", tabId: nil, profileId: other)
+        manager.stopRecordingForQuit()
+        try await manager.clearAllForQuit()
+        manager.addVisit(url: legacy, title: "Late", tabId: nil)
+        let remaining = await manager.getHistory()
+        precondition(remaining.entries.isEmpty)
+        let reopened = try ModelContainer(for: HistoryEntity.self, configurations: ModelConfiguration(url: url))
+        let count = try ModelContext(reopened).fetchCount(FetchDescriptor<HistoryEntity>())
+        precondition(count == 0 && !FileManager.default.fileExists(atPath: index.path))
+        print("PASS: quit clear drains writes and removes page text and all profiles")
         print("PASS: index migration, profile isolation/adoption, batched writes, recency, localized paginated search, write ordering, incognito and retention across spaces")
     }
 }

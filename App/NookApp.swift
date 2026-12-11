@@ -27,9 +27,7 @@ struct NookApp: App {
     @State private var tabOrganizerManager = TabOrganizerManager()
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
 
-    // TEMPORARY: BrowserManager will be phased out as a global singleton.
-    // Eventually each manager (TabsController, etc.) will be independent and injected via environment.
-    @StateObject private var browserManager: BrowserManager
+    @StateObject private var startup: BrowserStartup
 
     init() {
         // Nook owns tab presentation; AppKit must not merge browser windows into native tabs.
@@ -39,8 +37,7 @@ struct NookApp: App {
         _settingsManager = State(initialValue: settings)
         let registry = WindowRegistry()
         _windowRegistry = State(initialValue: registry)
-        _browserManager = StateObject(
-            wrappedValue: BrowserManager(settings: settings, windowRegistry: registry))
+        _startup = StateObject(wrappedValue: BrowserStartup(settings: settings, registry: registry))
         let config = AIConfigService()
         _aiConfigService = State(initialValue: config)
         _aiService = State(initialValue: AIService(configService: config))
@@ -48,35 +45,53 @@ struct NookApp: App {
 
     var body: some Scene {
         WindowGroup {
-            TransitionView(showB: $settingsManager.didFinishOnboarding) {
-                OnboardingView()
-                    .ignoresSafeArea(.all)
-                    .background(BackgroundWindowModifier())
-                    .environment(\.nookSettings, settingsManager)
-                    .environment(settingsManager)
-                    .environmentObject(browserManager)
-                    .environment(browserManager.tabs)
-            } viewB: {
-                ContentView()
-                    .onWindowRegistered {
-                        setupApplicationLifecycle()
+            Group {
+                if let browserManager = startup.manager {
+                    TransitionView(showB: $settingsManager.didFinishOnboarding) {
+                        OnboardingView()
+                            .ignoresSafeArea(.all)
+                            .background(BackgroundWindowModifier())
+                            .environment(\.nookSettings, settingsManager)
+                            .environment(settingsManager)
+                            .environmentObject(browserManager)
+                            .environment(browserManager.tabs)
+                    } viewB: {
+                        ContentView()
+                            .onWindowRegistered {
+                                setupApplicationLifecycle(browserManager)
+                            }
+                            .ignoresSafeArea(.all)
+                            .background(BackgroundWindowModifier())
+                            .environmentObject(browserManager)
+                            .environment(browserManager.tabs)
+                            .environment(windowRegistry)
+                            .environment(webViewCoordinator)
+                            .environment(\.nookSettings, settingsManager)
+                            .environment(settingsManager)
+                            .environment(\.tabActions, browserManager)
+                            .environment(keyboardShortcutManager)
+                            .environment(aiConfigService)
+                            .environment(mcpManager)
+                            .environment(aiService)
+                            .environment(tabOrganizerManager)
                     }
-                    .ignoresSafeArea(.all)
-                    .background(BackgroundWindowModifier())
-                    .environmentObject(browserManager)
-                    .environment(browserManager.tabs)
-                    .environment(windowRegistry)
-                    .environment(webViewCoordinator)
-                    .environment(\.nookSettings, settingsManager)
-                    .environment(settingsManager)
-                    .environment(\.tabActions, browserManager)
-                    .environment(keyboardShortcutManager)
-                    .environment(aiConfigService)
-                    .environment(mcpManager)
-                    .environment(aiService)
-                    .environment(tabOrganizerManager)
-                
-                
+                } else {
+                    VStack(spacing: 16) {
+                        if let failure = startup.failure {
+                            Text("Nook couldn’t finish clearing browsing data").font(.headline)
+                            Text(failure)
+                            HStack {
+                                Button("Quit") { NSApp.terminate(nil) }
+                                Button("Skip Unfinished Cleanup") { startup.skip() }
+                                Button("Retry") { startup.retry() }.keyboardShortcut(.defaultAction)
+                            }
+                        } else {
+                            ProgressView("Finishing browsing data cleanup…")
+                        }
+                    }
+                    .frame(minWidth: 480, minHeight: 240)
+                    .onAppear { startup.retry() }
+                }
             }
             // AppDelegate routes URLs; reuse the open scene instead of creating another one.
             .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
@@ -86,30 +101,34 @@ struct NookApp: App {
         .restorationBehavior(.disabled)
         .windowStyle(.hiddenTitleBar)
         .commands {
-            NookCommands(
-                browserManager: browserManager,
-                windowRegistry: windowRegistry,
-                shortcutManager: keyboardShortcutManager,
-                tabOrganizerManager: tabOrganizerManager
-            )
+            if let browserManager = startup.manager {
+                NookCommands(
+                    browserManager: browserManager,
+                    windowRegistry: windowRegistry,
+                    shortcutManager: keyboardShortcutManager,
+                    tabOrganizerManager: tabOrganizerManager
+                )
+            }
         }
 
 
         // macOS 26 style sidebar settings window
         Settings {
-            SettingsWindow()
-                .environmentObject(browserManager)
-                .environment(browserManager.tabs)
-                .environmentObject(browserManager.gradientColorManager)
-                .environment(\.nookSettings, settingsManager)
-                .environment(settingsManager)
-                .environment(\.tabActions, browserManager)
-                .environment(\.contentBlocker, browserManager.contentBlockerManager)
-                .environment(\.siteRouting, browserManager.siteRoutingManager)
-                .environment(keyboardShortcutManager)
-                .environment(aiConfigService)
-                .environment(mcpManager)
-                .environment(tabOrganizerManager)
+            if let browserManager = startup.manager {
+                SettingsWindow()
+                    .environmentObject(browserManager)
+                    .environment(browserManager.tabs)
+                    .environmentObject(browserManager.gradientColorManager)
+                    .environment(\.nookSettings, settingsManager)
+                    .environment(settingsManager)
+                    .environment(\.tabActions, browserManager)
+                    .environment(\.contentBlocker, browserManager.contentBlockerManager)
+                    .environment(\.siteRouting, browserManager.siteRoutingManager)
+                    .environment(keyboardShortcutManager)
+                    .environment(aiConfigService)
+                    .environment(mcpManager)
+                    .environment(tabOrganizerManager)
+            }
         }
         // contentMinSize lets the window grow past the content's ideal size,
         // which .contentSize pinned it to.
@@ -119,7 +138,7 @@ struct NookApp: App {
     // MARK: - Application Lifecycle Setup
 
     /// Wires AI services to runtime dependencies (BrowserManager, MCP, etc.)
-    private func setupAIServices() {
+    private func setupAIServices(_ browserManager: BrowserManager) {
         aiService.browserManager = browserManager
         aiService.mcpManager = mcpManager
 
@@ -146,7 +165,7 @@ struct NookApp: App {
     /// 1. Moving WebViewCoordinator ownership to per-window state
     /// 2. Moving window management out of BrowserManager entirely
     /// 3. Using pure environment-based dependency injection
-    private func setupApplicationLifecycle() {
+    private func setupApplicationLifecycle(_ browserManager: BrowserManager) {
         guard appDelegate.browserManager == nil else {
             return
         }
@@ -250,12 +269,67 @@ struct NookApp: App {
             browserManager?.setActiveWindowState(windowState)
         }
 
-        setupAIServices()
+        setupAIServices(browserManager)
 
         // The initial window is registered and set up before external links can create windows.
         // URLs received during cold launch stay in AppDelegate's queue until this point.
         appDelegate.browserManager = browserManager
         appDelegate.drainPendingURLs()
+    }
+}
+
+/// Profile initialization restores session cookies immediately, so recovery must
+/// run before even constructing BrowserManager. All windows share one attempt.
+@MainActor
+private final class BrowserStartup: ObservableObject {
+    @Published private(set) var manager: BrowserManager?
+    @Published private(set) var failure: String?
+    private let settings: NookSettingsService
+    private let registry: WindowRegistry
+    private var running = false
+
+    init(settings: NookSettingsService, registry: WindowRegistry) {
+        self.settings = settings
+        self.registry = registry
+        if !FileManager.default.fileExists(atPath: PendingQuitCleanup.file.path) {
+            manager = BrowserManager(settings: settings, windowRegistry: registry)
+        }
+    }
+
+    /// Escape hatch for a damaged checkpoint or an unavailable store.
+    func skip() {
+        guard failure != nil, !running else { return }
+        let alert = NSAlert()
+        alert.messageText = "Open Nook without finishing cleanup?"
+        alert.informativeText = "Uncleared data may still be present. Nook will keep your settings for the next quit."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Skip Cleanup")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        do {
+            try FileManager.default.removeItem(at: PendingQuitCleanup.file)
+            manager = BrowserManager(settings: settings, windowRegistry: registry)
+        } catch {
+            failure = "Couldn’t remove the unfinished cleanup request."
+        }
+    }
+
+    func retry() {
+        guard !running, manager == nil else { return }
+        failure = nil
+        do {
+            let pending = try JSONDecoder().decode(PendingQuitCleanup.self, from: Data(contentsOf: PendingQuitCleanup.file))
+            running = true
+            QuitCleanup(pending).start { [self] remaining in
+                running = false
+                if remaining.isEmpty {
+                    manager = BrowserManager(settings: settings, windowRegistry: registry)
+                } else {
+                    failure = remaining.map(\.rawValue).joined(separator: ", ")
+                }
+            }
+        } catch {
+            failure = "The list of unfinished tasks couldn’t be read."
+        }
     }
 }
 

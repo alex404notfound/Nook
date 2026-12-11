@@ -59,7 +59,7 @@ enum SettingsTabs: String, Hashable, CaseIterable {
         case .general: return ["startup", "search engine", "tabs", "quit", "update"]
         case .appearance: return ["theme", "dark", "light", "sidebar"]
         case .ai: return ["gemini", "openrouter", "ollama", "mcp"]
-        case .privacy: return ["cookies", "cache", "tracking", "website data"]
+        case .privacy: return ["cookies", "cache", "tracking", "website data", "history", "clear on quit", "exceptions", "downloads"]
         case .adBlocker: return ["ads", "filters", "blocking", "allowlist", "whitelist"]
         case .tweaks: return ["youtube", "shorts", "thumbnails", "sponsorblock", "facebook", "instagram", "reels", "download", "social media"]
         case .links: return ["air traffic control", "routing", "rules", "domains", "external", "mini window"]

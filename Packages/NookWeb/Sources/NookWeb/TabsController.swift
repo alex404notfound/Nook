@@ -70,7 +70,7 @@ public final class TabsController {
     @ObservationIgnored private(set) var undoStack: [Change] = []
     /// Collects the changes of one multi-item intent into a single undo step (`grouped`).
     @ObservationIgnored private var undoGroup: Change?
-    @ObservationIgnored private var isTerminating = false
+    @ObservationIgnored private(set) var isTerminating = false
     @ObservationIgnored public let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Nook", category: "Tabs")
 
     // MARK: - Injected
@@ -456,6 +456,7 @@ public final class TabsController {
     /// The session for an item, created when missing. A synced item opens its saved open page,
     /// else its home URL.
     public func ensureSession(for itemID: UUID) -> PageSession? {
+        guard !isTerminating else { return nil }
         if let existing = session(for: itemID) { return existing }
         guard let owner = owner(ofItem: itemID), let item = tree(owner).item(itemID),
               case .tab(let homeURL, let pageTitle) = item.kind else { return nil }
@@ -512,10 +513,18 @@ public final class TabsController {
         return profile
     }
 
-    /// Every space's data store, made if it does not exist yet. For whole-app cleanup only.
-    var allSpaceProfiles: [Profile] {
-        var seen = Set<UUID>()
-        return tree.orderedSpaces.compactMap { profile(forSpace: $0.id) }.filter { seen.insert($0.id).inserted }
+    /// Enumerate store IDs without restoring session cookies in unopened Spaces.
+    public var persistentStoreIDs: Set<UUID> {
+        Set(tree.orderedSpaces.compactMap { tree.dataStoreID(for: $0.id) })
+    }
+
+    /// Called after flushSync. Leave the saved tab tree alone.
+    public func prepareForWebsiteCleanup(clearCookies: Bool) -> [UUID: WKWebsiteDataStore] {
+        if clearCookies {
+            for profile in spaceProfiles.values { profile.stopSavingCookiesForQuit() }
+        }
+        for session in liveSessions.values { session.tearDown() }
+        return spaceProfiles.mapValues(\.dataStore)
     }
 
     /// Drops a cached data store no space uses any more.

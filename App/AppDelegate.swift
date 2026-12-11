@@ -19,13 +19,6 @@ import NookWeb
 /// - **Mouse Button Events**: Maps mouse buttons 2/3/4 to command palette, back, and forward
 /// - **App Termination**: Coordinates graceful shutdown with data persistence
 /// - **Sparkle Updates**: Integrates with Sparkle framework for auto-updates
-///
-/// The termination flow uses async persistence to avoid MainActor deadlocks:
-/// 1. Returns `.terminateLater` immediately
-/// 2. Persists tab snapshots atomically
-/// 3. Saves SwiftData context
-/// 4. Cleans up WKWebView processes
-/// 5. Replies with terminate approval
 class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
     private static let log = Logger(
         subsystem: Bundle.main.bundleIdentifier ?? "Nook", category: "AppTermination")
@@ -211,12 +204,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
 
     // MARK: - Application Termination
 
-    /// Saves tab state and SwiftData synchronously, then lets the app quit.
+    private var cleanupInProgress = false
+
+    /// Save tab state and SwiftData first, then wait for any requested cleanup.
     ///
     /// Every quit path (Cmd+Q with or without the warning, Dock, logout, restart) comes
-    /// through here, so this is the one place that guarantees the final save. Pages are not
-    /// closed first: the WebContent processes exit with the app anyway.
+    /// through here, so this is the one place that guarantees the final save.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if cleanupInProgress { return .terminateLater }
         if let count = browserManager?.downloadManager.activeDownloads.count, count > 0 {
             let alert = NSAlert()
             alert.messageText = "Quit while downloading?"
@@ -224,6 +219,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
             alert.addButton(withTitle: "Quit")
             alert.addButton(withTitle: "Cancel")
             if alert.runModal() != .alertFirstButtonReturn { return .terminateCancel }
+        }
+        let pending: PendingQuitCleanup? = browserManager.flatMap { manager in
+            let settings = manager.tabs.settings.clearOnQuit
+            guard settings.enabled else { return nil }
+            return PendingQuitCleanup(settings: settings, storeIDs: manager.tabs.persistentStoreIDs)
+        }
+        if let pending {
+            do { try pending.save(to: PendingQuitCleanup.file) }
+            catch {
+                let alert = NSAlert()
+                alert.messageText = "Nook couldn’t prepare to clear browsing data."
+                alert.informativeText = "Check available disk space and try quitting again."
+                alert.runModal()
+                return .terminateCancel
+            }
         }
         let start = CFAbsoluteTimeGetCurrent()
         if let manager = browserManager {
@@ -242,7 +252,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
             }
         }
         AppDelegate.log.info("Quit save finished in \(String(format: "%.3f", CFAbsoluteTimeGetCurrent() - start))s")
-        return .terminateNow
+        guard let manager = browserManager, let pending else { return .terminateNow }
+        cleanupInProgress = true
+        if pending.remaining.contains(.history) { manager.historyManager.stopRecordingForQuit() }
+        if pending.remaining.contains(.downloads) { manager.downloadManager.stopRecordingForQuit() }
+        let clearCookies = pending.remaining.contains(.siteData)
+        var live: [UUID: WKWebsiteDataStore] = [:]
+        if clearCookies || pending.remaining.contains(.cache) {
+            manager.peekManager.dismissPeek()
+            manager.externalMiniWindowManager.closeForQuit()
+            live = manager.tabs.prepareForWebsiteCleanup(clearCookies: clearCookies)
+        }
+        QuitCleanup(pending, history: manager.historyManager, live: live).start { remaining in
+            if !remaining.isEmpty { Self.log.error("Browsing data cleanup will resume on next launch") }
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {

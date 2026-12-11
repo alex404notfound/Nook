@@ -82,13 +82,28 @@ enum DownloadHistoryStore {
     }
 
     /// Off the main thread; the newest write wins.
-    static func save(_ snapshots: [DownloadSnapshot]) {
+    static func save(_ snapshots: [DownloadSnapshot], to url: URL = fileURL) {
         let newest = records(from: snapshots)
-        let url = fileURL
         queue.async {
             guard let data = try? JSONEncoder().encode(newest) else { return }
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    /// Enqueued after previous saves. The downloaded files themselves are never touched.
+    static func clear(at url: URL = fileURL) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                do {
+                    try FileManager.default.removeItem(at: url)
+                    continuation.resume()
+                } catch CocoaError.fileNoSuchFile {
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
         }
     }
 

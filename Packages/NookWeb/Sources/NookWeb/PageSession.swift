@@ -332,6 +332,7 @@ public final class PageSession: NSObject, Identifiable {
     // MARK: - Web View Lifecycle
 
     public func loadWebViewIfNeeded() {
+        guard controller?.isTerminating != true else { return }
         if primaryWebView == nil {
             setupWebView()
         }
@@ -345,6 +346,7 @@ public final class PageSession: NSObject, Identifiable {
     }
 
     private func setupWebView() {
+        guard controller?.isTerminating != true else { return }
         let interval = BrowserPerformance.signposter.beginInterval("WebViewCreation")
         defer { BrowserPerformance.signposter.endInterval("WebViewCreation", interval) }
         let resolvedProfile = profile
@@ -621,6 +623,7 @@ public final class PageSession: NSObject, Identifiable {
     }
 
     public func load(_ newURL: URL) {
+        guard controller?.isTerminating != true else { return }
         // A view shows web pages or one extension's pages. Crossing over takes a new view.
         // A popup's view is WebKit's and stays as it is.
         if primaryWebView != nil, !isPopupHost, !isReplacingView {

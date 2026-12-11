@@ -27,6 +27,7 @@ public final class NookSettingsService {
     private let adBlockerLastUpdateKey = "settings.adBlockerLastUpdate"
     private let debugToggleUpdateNotificationKey = "settings.debugToggleUpdateNotification"
     private let lastSeenVersionKey = "settings.lastSeenVersion"
+    private let clearOnQuitKey = "settings.clearOnQuit"
     private let askBeforeQuitKey = "settings.askBeforeQuit"
     private let allowNookURLsKey = "settings.allowNookURLs"
     private let sidebarPositionKey = "settings.sidebarPosition"
@@ -298,6 +299,15 @@ public final class NookSettingsService {
     public var allowNookURLs: Bool {
         didSet {
             userDefaults.set(allowNookURLs, forKey: allowNookURLsKey)
+        }
+    }
+
+    public var clearOnQuit: ClearOnQuitSettings {
+        didSet {
+            if clearOnQuit.enabled && !clearOnQuit.hasAnyCategory { clearOnQuit.enabled = false }
+            if let data = try? JSONEncoder().encode(clearOnQuit) {
+                userDefaults.set(data, forKey: clearOnQuitKey)
+            }
         }
     }
 
@@ -618,6 +628,7 @@ public final class NookSettingsService {
             tabManagementModeKey: TabManagementMode.standard.rawValue,
             adBlockerEnabledKey: false,
             debugToggleUpdateNotificationKey: false,
+            clearOnQuitKey: (try? JSONEncoder().encode(ClearOnQuitSettings())) ?? Data(),
             askBeforeQuitKey: true,
             allowNookURLsKey: false,
             externalLinksInMiniWindowKey: true,
@@ -750,6 +761,9 @@ public final class NookSettingsService {
         self.debugToggleUpdateNotification = userDefaults.bool(forKey: debugToggleUpdateNotificationKey)
         self.lastSeenVersion = userDefaults.string(forKey: lastSeenVersionKey)
         self.externalLinksInMiniWindow = userDefaults.bool(forKey: externalLinksInMiniWindowKey)
+        self.clearOnQuit = userDefaults.data(forKey: clearOnQuitKey).flatMap {
+            try? JSONDecoder().decode(ClearOnQuitSettings.self, from: $0)
+        } ?? ClearOnQuitSettings()
         self.askBeforeQuit = userDefaults.bool(forKey: askBeforeQuitKey)
         self.allowNookURLs = userDefaults.bool(forKey: allowNookURLsKey)
         self.sidebarPosition = SidebarPosition(rawValue: userDefaults.string(forKey: sidebarPositionKey) ?? "left") ?? SidebarPosition.left

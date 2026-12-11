@@ -325,6 +325,10 @@ public class DownloadManager: NSObject {
 
     // MARK: - Kept across launches
 
+    @ObservationIgnored private var historyStopped = false
+
+    func stopRecordingForQuit() { historyStopped = true }
+
     @ObservationIgnored private var restoreStarted = false
     @ObservationIgnored private var restoreFinished = false
     @ObservationIgnored private var persistAfterRestore = false
@@ -332,10 +336,10 @@ public class DownloadManager: NSObject {
     /// Earlier launches' finished downloads, read the first time the list is wanted rather than
     /// at launch. The file checks run off the main thread; rows appear when they are done.
     private func restoreIfNeeded() {
-        guard !restoreStarted else { return }
+        guard !historyStopped, !restoreStarted else { return }
         restoreStarted = true
         DownloadHistoryStore.load { [weak self] records in
-            guard let self else { return }
+            guard let self, !self.historyStopped else { return }
             for record in records {
                 let url = URL(fileURLWithPath: record.path)
                 let item = Download(download: nil, originalURL: record.originalURL,
@@ -355,6 +359,7 @@ public class DownloadManager: NSObject {
     }
 
     private func persist() {
+        guard !historyStopped else { return }
         restoreIfNeeded()
         // Saving before the old history is in would overwrite it with this launch's downloads alone.
         guard restoreFinished else { persistAfterRestore = true; return }
