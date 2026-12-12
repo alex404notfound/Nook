@@ -56,10 +56,8 @@ public class BrowserConfiguration {
 
         // Note: webExtensionController will be set by ExtensionManager during initialization
 
-        // MARK: Passkey suppression
-        // Pending Apple approval of com.apple.developer.web-browser.public-key-credential,
-        // tell websites we don't support platform authenticators so they won't prompt for passkeys.
-        // TODO: Remove this once the entitlement is granted.
+        #if os(iOS)
+        // Preserve the existing passkey fallback on iOS.
         let passkeySuppress = WKUserScript(
             source: """
             // Nook Passkey Suppression
@@ -80,6 +78,7 @@ public class BrowserConfiguration {
             forMainFrameOnly: false
         )
         config.userContentController.addUserScript(passkeySuppress)
+        #endif
 
         return config
     }()

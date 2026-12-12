@@ -192,7 +192,15 @@ public final class PageSession: NSObject, Identifiable {
     public var hasPlayingVideo: Bool = false
     public var hasVideoContent: Bool = false
     public var hasPiPActive: Bool = false
-    public var hasPlayingAudio: Bool = false
+    public var hasPlayingAudio: Bool = false {
+        didSet {
+            #if os(macOS)
+            if oldValue && !hasPlayingAudio && !hasAudioContent {
+                lastAudiblePlaybackEndedAt = Date()
+            }
+            #endif
+        }
+    }
     public var isAudioMuted: Bool = false
     public var hasAudioContent: Bool = false {
         didSet {
@@ -200,11 +208,24 @@ public final class PageSession: NSObject, Identifiable {
                 if hasAudioContent {
                     startNativeAudioMonitoring()
                 } else {
+                    #if os(macOS)
+                    if !hasPlayingAudio { lastAudiblePlaybackEndedAt = Date() }
+                    #endif
                     stopNativeAudioMonitoring()
                 }
             }
         }
     }
+
+    #if os(macOS)
+    @ObservationIgnored public private(set) var lastAudiblePlaybackEndedAt: Date?
+
+    /// Brief gaps between tracks are common, including during a page navigation.
+    public func hasActiveOrRecentAudio(at now: Date = Date()) -> Bool {
+        hasPlayingAudio || hasAudioContent
+            || lastAudiblePlaybackEndedAt.map { now.timeIntervalSince($0) < 60 } == true
+    }
+    #endif
 
     // MARK: - Chrome
 
@@ -554,6 +575,9 @@ public final class PageSession: NSObject, Identifiable {
         hasPlayingVideo = false
         hasPlayingAudio = false
         hasAudioContent = false
+        #if os(macOS)
+        lastAudiblePlaybackEndedAt = nil
+        #endif
         hasVideoContent = false
         // Also covers `tearDown`, which unloads first.
         switcherSnapshot = nil

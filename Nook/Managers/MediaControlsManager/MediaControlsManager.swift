@@ -111,9 +111,8 @@ final class MediaControlsManager {
             }
         }
 
-        // Use assignedWebView as fallback to avoid triggering lazy initialization
-        // Media controls only work on tabs that are currently displayed
-        if webViews.isEmpty, let fallback = tab.assignedWebView {
+        // A background tab can still be playing in a live view.
+        if webViews.isEmpty, let fallback = tab.webView {
             webViews.append(fallback)
         }
 
@@ -121,14 +120,18 @@ final class MediaControlsManager {
     }
 
     @discardableResult
-    private func executeMediaScript(for tab: PageSession, script: String, description: String) async -> (handled: Bool, payload: Any?) {
+    private func executeMediaScript(
+        for tab: PageSession, script: String, arguments: [String: Any] = [:]
+    ) async -> (handled: Bool, payload: Any?) {
         let webViews = resolveWebViews(for: tab)
         var handled = false
         var payload: Any?
 
         for webView in webViews {
             do {
-                let result = try await webView.evaluateJavaScript(script)
+                let result = try await webView.callAsyncJavaScript(
+                    "return \(script)", arguments: arguments, contentWorld: .page
+                )
 
                 if let dict = result as? [String: Any],
                    let didHandle = dict["handled"] as? Bool {
@@ -160,35 +163,34 @@ final class MediaControlsManager {
 
     // MARK: - Media Controls
 
-    /// Toggle play/pause on media player
-    func playPause(tab explicitTab: PageSession? = nil) async -> Bool? {
+    /// Toggle playback, or apply an explicit Play or Pause command.
+    func playPause(tab explicitTab: PageSession? = nil, playing requestedPlayback: Bool? = nil) async -> Bool? {
         guard let tab = explicitTab ?? findActiveMediaTab() else { return nil }
 
         let script = """
-        (function() {
-            const video = document.querySelector('video');
-            if (video) {
-                if (video.paused) {
-                    video.play();
-                } else {
-                    video.pause();
-                }
-                return { handled: true, isPlaying: !video.paused, mediaType: 'video' };
+        (async function() {
+            const players = Array.from(document.querySelectorAll('video, audio'));
+            const audible = player => !player.muted && player.volume > 0;
+            const playing = player => !player.paused && !player.ended;
+            const player = players.find(player => playing(player) && audible(player))
+                ?? players.find(player => player.currentTime > 0 && audible(player))
+                ?? players.find(player => player.readyState > 0 && audible(player))
+                ?? players.find(playing)
+                ?? players.find(player => player.readyState > 0);
+            if (!player) {
+                return { handled: false };
             }
-            const audio = document.querySelector('audio');
-            if (audio) {
-                if (audio.paused) {
-                    audio.play();
-                } else {
-                    audio.pause();
-                }
-                return { handled: true, isPlaying: !audio.paused, mediaType: 'audio' };
+            if (requestedPlayback ?? !playing(player)) {
+                await player.play();
+            } else {
+                player.pause();
             }
-            return { handled: false, isPlaying: false };
+            return { handled: true, isPlaying: !player.paused && !player.ended, mediaType: player.localName };
         })();
         """
 
-        let result = await executeMediaScript(for: tab, script: script, description: "toggle play/pause")
+        let requestedValue: Any = requestedPlayback.map { NSNumber(value: $0) } ?? NSNull()
+        let result = await executeMediaScript(for: tab, script: script, arguments: ["requestedPlayback": requestedValue])
         var playbackState: Bool?
 
         if result.handled,
@@ -242,7 +244,7 @@ final class MediaControlsManager {
         })();
         """
 
-        _ = await executeMediaScript(for: tab, script: script, description: "skip to next")
+        _ = await executeMediaScript(for: tab, script: script)
 
         // YouTube takes time to navigate after clicking next — refresh title after a delay
         try? await Task.sleep(nanoseconds: 1_500_000_000) // 1.5s
@@ -276,7 +278,7 @@ final class MediaControlsManager {
         })();
         """
 
-        _ = await executeMediaScript(for: tab, script: script, description: "skip to previous")
+        _ = await executeMediaScript(for: tab, script: script)
 
         // YouTube takes time to navigate after clicking previous — refresh title after a delay
         try? await Task.sleep(nanoseconds: 1_500_000_000) // 1.5s

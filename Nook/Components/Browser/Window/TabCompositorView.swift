@@ -155,7 +155,8 @@ class TabCompositorManager: ObservableObject {
             lastAccessTimes.removeValue(forKey: itemID)
             return
         }
-        let idle = lastAccessTimes[itemID].map { Date().timeIntervalSince($0) } ?? mode.unloadTimeout
+        let now = Date()
+        let idle = lastAccessTimes[itemID].map { now.timeIntervalSince($0) } ?? mode.unloadTimeout
         if idle < firstStageDelay - 1 {
             restartTimer(for: itemID, after: firstStageDelay - idle)
             return
@@ -170,7 +171,9 @@ class TabCompositorManager: ObservableObject {
         // wake the app.
         if isPinned(itemID) { return }
 
-        let remaining = mode.unloadTimeout - idle
+        // Playback counts as activity even when the tab has been in the background for hours.
+        let timeSincePlayback = session.lastAudiblePlaybackEndedAt.map { now.timeIntervalSince($0) } ?? idle
+        let remaining = mode.unloadTimeout - min(idle, timeSincePlayback)
         if remaining > 1 {
             restartTimer(for: itemID, after: remaining)
             return
@@ -192,13 +195,12 @@ class TabCompositorManager: ObservableObject {
         }
     }
 
-    /// Shared eligibility for automatic eviction and bulk hidden-page unloading. A user
-    /// unloading one page deliberately bypasses this policy.
+    /// Eligibility shared by the automatic eviction paths.
     func canUnloadInactive(_ session: PageSession) -> Bool {
         guard let tabs, !session.isUnloaded, !tabs.isOnScreen(session.itemID) else { return false }
         // A silent video nobody can see is not a reason to keep a page: news sites loop muted
-        // clips forever. Audible media and picture-in-picture are.
-        if session.hasPiPActive || session.hasPlayingAudio || session.hasAudioContent {
+        // clips forever. Allow short gaps in audible playback.
+        if session.hasPiPActive || session.hasActiveOrRecentAudio() {
             return false
         }
         var views = browserManager?.webViewCoordinator?.getAllWebViews(for: session.itemID) ?? []

@@ -274,6 +274,7 @@ struct NookApp: App {
         // The initial window is registered and set up before external links can create windows.
         // URLs received during cold launch stay in AppDelegate's queue until this point.
         appDelegate.browserManager = browserManager
+        appDelegate.systemMediaControls = SystemMediaControls(browserManager: browserManager)
         appDelegate.drainPendingURLs()
     }
 }

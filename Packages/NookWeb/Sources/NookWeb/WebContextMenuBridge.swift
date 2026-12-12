@@ -292,6 +292,21 @@ public final class WebContextMenuBridge: NSObject, WKScriptMessageHandler, WKScr
             if (!event.isTrusted) return;
             console.log('[Nook Context Menu] capturePayload called');
             try {
+                // Native text editing owns the menu; report .ignored and let WebKit show it.
+                const target = event.composedPath()[0];
+                const element = target instanceof Element ? target : target?.parentElement;
+                const nativeText = (element instanceof HTMLInputElement &&
+                    /^(email|number|password|search|tel|text|url)$/.test(element.type)) ||
+                    element instanceof HTMLTextAreaElement ||
+                    element?.isContentEditable;
+                if (nativeText) {
+                    window.webkit.messageHandlers.contextMenuPayload.postMessage({
+                        invocations: INVOCATIONS.ignored,
+                        parameters: {}
+                    });
+                    return;
+                }
+
                 var invocations = 0;
                 var params = {};
 

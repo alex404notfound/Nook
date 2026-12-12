@@ -33,6 +33,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
     // MCP Manager reference for cleanup on termination
     var mcpManager: MCPManager?
 
+    var systemMediaControls: SystemMediaControls?
+
     private let urlEventClass = AEEventClass(kInternetEventClass)
     private let urlEventID = AEEventID(kAEGetURL)
     private var mouseEventMonitor: Any?
