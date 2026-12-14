@@ -314,7 +314,13 @@ extension TabsController {
         window.spaceID = spaceID
         if changed { sessionDelegate?.windowSpaceChanged(window) }
         let order = displayOrder(in: window)
-        if let remembered = window.selectedItemBySpace[spaceID], order.contains(remembered) {
+        let remembered = window.selectedItemBySpace[spaceID]
+        #if os(macOS)
+        let canRestore = remembered.map { source.item($0)?.isFolder == false && source.spaceID(of: $0) == spaceID } ?? false
+        #else
+        let canRestore = remembered.map(order.contains) ?? false
+        #endif
+        if let remembered, canRestore {
             select(remembered, in: window, leaving: previous)
         } else if !window.emptiedSpaces.contains(spaceID), let first = order.first {
             select(first, in: window, leaving: previous)
@@ -502,7 +508,7 @@ extension TabsController {
                 continue
             }
             let order = displayOrder(in: window)
-            let index = order.firstIndex(of: selected) ?? 0
+            let index = order.firstIndex(of: selected)
             // Recent items stay eligible inside collapsed folders; ones moved to another space do not.
             let source = tree(owner(of: window))
             // Only open tabs qualify: every tab in the tabs section, and pinned tabs or favorites
@@ -515,13 +521,20 @@ extension TabsController {
                 guard let item = source.item(id), !item.isFolder, isOpen(id) else { return false }
                 return source.spaceID(of: id) == spaceID
             }
+            let after = index.map { order.dropFirst($0 + 1) } ?? order[...]
+            let before = index.map { order.prefix($0) } ?? []
             let candidates = recent
-                + order[(index + 1)...].filter { !ids.contains($0) && isOpen($0) }
-                + order[..<index].reversed().filter { !ids.contains($0) && isOpen($0) }
+                + after.filter { !ids.contains($0) && isOpen($0) }
+                + before.reversed().filter { !ids.contains($0) && isOpen($0) }
+            #if os(macOS)
+            let next = candidates.first ?? openTabs(inSpace: spaceID).first { !ids.contains($0.id) }?.id
+            #else
+            let next = candidates.first
+            #endif
             for (space, item) in window.selectedItemBySpace where ids.contains(item) {
                 window.selectedItemBySpace[space] = nil
             }
-            if let next = candidates.first {
+            if let next {
                 select(next, in: window)
             } else {
                 window.selectedItemBySpace[spaceID] = nil
@@ -546,8 +559,16 @@ extension TabsController {
         let before = tree(owner).item(itemID)
         guard perform(owner, "move", { try $0.move(itemID, to: parent, after: after, currentURL: currentURL) }) != nil else { return }
         if let before, before.parent != parent { dismissFromLiveFolder(before) }
+        let destination = tree(owner)
+        let isSynced = destination.scope(of: itemID) == .synced
+        #if os(macOS)
+        if case .privateWindow = owner, !wasSynced, isSynced {
+            for id in destination.subtree(of: itemID) where destination.item(id)?.isFolder == false {
+                _ = ensureSession(for: id)
+            }
+        }
+        #endif
         guard case .main = owner else { return }
-        let isSynced = tree.scope(of: itemID) == .synced
         if current != nil {
             tabEvents?.tabMoved(itemID: itemID, from: oldIndex, in: oldWindow, pinnedChanged: wasSynced != isSynced)
         }
@@ -555,8 +576,15 @@ extension TabsController {
             for id in tree.subtree(of: itemID) { setOpenPage(id, nil) }
         } else if !wasSynced, isSynced {
             for id in tree.subtree(of: itemID) {
-                guard let page = session(for: id), tree.item(id)?.isFolder == false else { continue }
-                setOpenPage(id, OpenPage(url: page.url, title: page.title))
+                if let page = session(for: id) {
+                    setOpenPage(id, OpenPage(url: page.url, title: page.title))
+                    continue
+                }
+                #if os(macOS)
+                if let item = tree.item(id), case .tab(let url, let title) = item.kind {
+                    setOpenPage(id, OpenPage(url: url, title: title))
+                }
+                #endif
             }
             if case .pinned = tree.section(of: itemID) {
                 onTabsPinned?(tree.subtree(of: itemID).filter { tree.item($0)?.isFolder == false })

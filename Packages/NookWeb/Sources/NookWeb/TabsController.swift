@@ -314,6 +314,26 @@ public final class TabsController {
         return tree(owner).visibleRows(space: spaceID, openFolders: openFolders(owner))
     }
 
+    #if os(macOS)
+    /// Open pages in sidebar order, including tabs inside collapsed folders and unloaded tabs.
+    public func openTabs(inSpace spaceID: UUID) -> [Item] {
+        guard let owner = owner(ofSpace: spaceID) else { return [] }
+        let source = tree(owner)
+        func hasOpenPage(_ itemID: UUID) -> Bool {
+            switch owner {
+            case .main: device.openPages[itemID] != nil || liveSessions[itemID] != nil
+            case .privateWindow(let window): window.privateSessions[itemID] != nil
+            }
+        }
+        let favorites = source.favorites(of: spaceID).filter { hasOpenPage($0.id) }
+        let rows = source.visibleRows(space: spaceID, openFolders: nil)
+        return favorites + rows.compactMap { row in
+            guard !row.item.isFolder, row.section == .tabs || hasOpenPage(row.id) else { return nil }
+            return row.item
+        }
+    }
+    #endif
+
     /// Loose tabs Clear closes in a space, keeping the trails of `keeping`.
     public func tabsToClear(in spaceID: UUID, keeping: [UUID]) -> [UUID] {
         guard let owner = owner(ofSpace: spaceID) else { return [] }

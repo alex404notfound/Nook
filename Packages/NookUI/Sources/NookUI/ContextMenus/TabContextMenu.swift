@@ -24,6 +24,7 @@ public enum TabMenuContext {
 public struct TabContextMenu: View {
     let itemID: UUID
     let context: TabMenuContext
+    private let onRename: (() -> Void)?
 
     @Environment(BrowserWindowState.self) private var windowState: BrowserWindowState?
     @Environment(\.tabActions) private var actions
@@ -32,10 +33,12 @@ public struct TabContextMenu: View {
 
     public init(
         itemID: UUID,
-        context: TabMenuContext
+        context: TabMenuContext,
+        onRename: (() -> Void)? = nil
     ) {
         self.itemID = itemID
         self.context = context
+        self.onRename = onRename
     }
 
     public var body: some View {
@@ -228,10 +231,8 @@ public struct TabContextMenu: View {
     @ViewBuilder
     private func editSection(_ item: Item, section: Parent?) -> some View {
         // Rename needs the row's inline text field, which only outline rows render.
-        if context == .sidebar {
-            Button {
-                SidebarRenameState.shared.itemID = itemID
-            } label: {
+        if context == .sidebar, let onRename {
+            Button(action: onRename) {
                 Label("Rename", systemImage: "pencil")
             }
         }

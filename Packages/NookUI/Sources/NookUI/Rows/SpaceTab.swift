@@ -20,32 +20,36 @@ public struct SpaceTab: View {
     var menuContext: TabMenuContext = .sidebar
     /// A tab with a trail of child tabs draws a chevron that collapses it, as a folder row does.
     var hasChildren = false
+    private let closesPage: Bool
+    private let rangeTabIDs: [UUID]?
 
     @State private var isHovering: Bool = false
     @State private var isCloseHovering: Bool = false
     @State private var isResetHovering: Bool = false
     @State private var draftName: String = ""
+    @State private var isRenaming = false
     @State private var selectedOnPress = false
     @FocusState private var isTextFieldFocused: Bool
     @Environment(BrowserWindowState.self) private var windowState
     @Environment(\.tabActions) private var actions
     @Environment(\.nookSettings) private var nookSettings
-    private let renameState = SidebarRenameState.shared
-
     @Environment(TabsController.self) private var tabs
     private var session: PageSession? { tabs.session(for: item.id) }
-    private var isRenaming: Bool { renameState.itemID == item.id }
     private var isUnloaded: Bool { session?.isUnloaded ?? true }
 
 
     public init(
         item: Item,
         menuContext: TabMenuContext = .sidebar,
-        hasChildren: Bool = false
+        hasChildren: Bool = false,
+        closesPage: Bool = false,
+        rangeTabIDs: [UUID]? = nil
     ) {
         self.item = item
         self.menuContext = menuContext
         self.hasChildren = hasChildren
+        self.closesPage = closesPage
+        self.rangeTabIDs = rangeTabIDs
     }
 
     /// The folder row's chevron; clicking it collapses the trail without selecting the tab.
@@ -73,7 +77,8 @@ public struct SpaceTab: View {
                 return
             }
             if clickHolds(.shift) {
-                windowState.multiSelection.extend(to: item.id, rows: tabs.sectionTabIDs(containing: item.id, in: windowState), current: current)
+                let order = rangeTabIDs ?? tabs.sectionTabIDs(containing: item.id, in: windowState)
+                windowState.multiSelection.extend(to: item.id, rows: order, current: current)
                 return
             }
             windowState.multiSelection.clear()
@@ -121,7 +126,7 @@ public struct SpaceTab: View {
                         .opacity(isUnloaded ? NookDesign.Surface.unloadedOpacity : 1)
                         .textFieldStyle(.plain)
                         .onSubmit { commitRename() }
-                        .onEscapeKey { renameState.itemID = nil }
+                        .onEscapeKey { isRenaming = false }
                         .focused($isTextFieldFocused)
                         .onAppear {
                             if draftName.isEmpty { draftName = title }
@@ -171,9 +176,11 @@ public struct SpaceTab: View {
                         }
                         // Synced loaded tabs: "-" unloads the page; unloaded synced tabs: "x" removes the item;
                         // tabs section: "x" closes.
-                        let useUnload = tabs.isSynced(item.id) && !isUnloaded
+                        let useUnload = !closesPage && tabs.isSynced(item.id) && !isUnloaded
                         Button(action: {
-                            if useUnload { tabs.unload(item.id) } else { tabs.remove(item.id) }
+                            if closesPage { tabs.close(item.id) }
+                            else if useUnload { tabs.unload(item.id) }
+                            else { tabs.remove(item.id) }
                             // The next row slides under the pointer; let it show its close button.
                             HoverResync.request(after: NookDesign.Motion.tabCloseDuration)
                         }) {
@@ -228,11 +235,8 @@ public struct SpaceTab: View {
         .onChange(of: isTextFieldFocused) { _, focused in
             if isRenaming && !focused { commitRename() }
         }
-        .onChange(of: isRenaming) { _, renaming in
-            if renaming { draftName = title }
-        }
         .contextMenu {
-            TabContextMenu(itemID: item.id, context: menuContext)
+            TabContextMenu(itemID: item.id, context: menuContext, onRename: { startRename(title) })
                 .environment(windowState)
                 .environment(tabs)
                 .environment(\.tabActions, actions)
@@ -279,7 +283,7 @@ public struct SpaceTab: View {
 
     private func startRename(_ title: String) {
         draftName = title
-        renameState.itemID = item.id
+        isRenaming = true
         isTextFieldFocused = true
     }
 
@@ -287,7 +291,7 @@ public struct SpaceTab: View {
     private func commitRename() {
         guard isRenaming else { return }
         let name = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
-        renameState.itemID = nil
+        isRenaming = false
         isTextFieldFocused = false
         if name != tabs.title(for: item) || name.isEmpty {
             tabs.rename(item.id, name.isEmpty ? nil : name)

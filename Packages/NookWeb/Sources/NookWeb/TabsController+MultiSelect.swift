@@ -13,7 +13,16 @@ extension TabsController {
     /// The window's multi-selected tabs in sidebar order. Empty unless two or more are visible.
     public func selectedItems(in window: BrowserWindowState) -> [UUID] {
         guard let spaceID = window.spaceID, window.multiSelection.ids.count > 1 else { return [] }
-        let ids = rows(space: spaceID).map(\.id).filter(window.multiSelection.contains)
+        let rows = rows(space: spaceID)
+        #if os(macOS)
+        let regular = Set(rows.filter { $0.section == .tabs }.map(\.id))
+        let extra = openTabs(inSpace: spaceID).map(\.id).filter { !regular.contains($0) }
+        let projected = Set(extra)
+        let order = extra + rows.map(\.id).filter { !projected.contains($0) }
+        #else
+        let order = rows.map(\.id)
+        #endif
+        let ids = order.filter(window.multiSelection.contains)
         return ids.count > 1 ? ids : []
     }
 

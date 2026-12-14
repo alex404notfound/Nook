@@ -25,6 +25,8 @@ enum DropZoneID: Hashable {
     case favorites(spaceID: UUID)
     /// The rows of a sidebar section (`.pinned` or `.tabs`).
     case section(Parent)
+    /// A drag source for an open tab shown outside its folder or saved section.
+    case openTabs(spaceID: UUID)
     /// A target without rows (space title, space switcher) that receives the item as a whole.
     case target(Parent)
 }

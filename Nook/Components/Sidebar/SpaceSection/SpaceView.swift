@@ -55,25 +55,53 @@ struct SpaceView: View {
 
     var body: some View {
         let rows = tabs.rows(space: spaceID)
-        // A folded pinned section still shows its selected tab, as Arc does.
         let selected = windowState.spaceID == spaceID ? windowState.selectedItemID : nil
-        let pinned = rows.filter {
-            $0.section == .pinned && (!tabs.isPinnedCollapsed(space: spaceID) || $0.id == selected)
-        }
+        let pinned = tabs.isPinnedCollapsed(space: spaceID) ? [] : rows.filter { $0.section == .pinned }
         let regular = rows.filter { $0.section == .tabs }
-        let split = splitPair(in: rows)
+        let regularIDs = regular.filter { !$0.item.isFolder }.map(\.id)
+        let visible = Set(regularIDs)
+        // Open bookmarks and tabs inside a collapsed branch still get a row in the tabs list.
+        let extra = tabs.openTabs(inSpace: spaceID).filter { !visible.contains($0.id) }
+        let tabIDs = extra.map(\.id) + regularIDs
+        let split = splitPair(in: tabIDs)
+        let selectedRowID = selected.flatMap { selected -> OutlineRowID? in
+            let id = split.flatMap { $0.contains(selected) ? $0.anchorID : nil } ?? selected
+            if visible.contains(id) { return .openTab(id) }
+            return tabIDs.contains(id) ? .extraTab(id) : nil
+        }
 
+        ScrollViewReader { scroll in
+            tabList(pinned: pinned, regular: regular, extra: extra, tabIDs: tabIDs, split: split)
+                .task(id: selectedRowID) {
+                    guard let selectedRowID else { return }
+                    // Let the tab list lay out a newly inserted row before asking to reveal it.
+                    await Task.yield()
+                    if !Task.isCancelled { scroll.scrollTo(selectedRowID) }
+                }
+        }
+    }
+
+    private enum OutlineRowID: Hashable {
+        case pinned(UUID)
+        case openTab(UUID)
+        case extraTab(UUID)
+    }
+
+    private func tabList(pinned: [Row], regular: [Row], extra: [Item], tabIDs: [UUID], split: SplitPair?) -> some View {
         ScrollView(.vertical) {
             VStack(spacing: NookDesign.Spacing.sectionGap) {
                 // An empty pinned section shows a drop slot only while a drag is on.
                 if !pinned.isEmpty {
-                    sectionList(.pinned(spaceID: spaceID), rows: pinned, split: split, showsTail: false)
+                    sectionList(.pinned(spaceID: spaceID), rows: pinned, split: nil, showsTail: false)
                         .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .top)))
                 }
 
                 VStack(spacing: NookDesign.Spacing.sectionGap) {
                     separatorAndNewTab(regular: regular)
-                    sectionList(.tabs(spaceID: spaceID), rows: regular, split: split, showsTail: true)
+                    VStack(spacing: 0) {
+                        extraOpenTabs(extra, tabIDs: tabIDs, split: split)
+                        sectionList(.tabs(spaceID: spaceID), rows: regular, split: split, showsTail: true, rangeTabIDs: tabIDs)
+                    }
                 }
             }
             .animation(reduceMotion || dragSession.isDragging ? nil : NookDesign.Motion.tabClose, value: pinned.isEmpty)
@@ -107,7 +135,7 @@ struct SpaceView: View {
 
     // MARK: - Sections
 
-    private func sectionList(_ section: Parent, rows allRows: [Row], split: SplitPair?, showsTail: Bool) -> some View {
+    private func sectionList(_ section: Parent, rows allRows: [Row], split: SplitPair?, showsTail: Bool, rangeTabIDs: [UUID]? = nil) -> some View {
         // The pair is one row at its anchor; the other half's own row is hidden.
         let rows = split.map { split in allRows.filter { !split.contains($0.id) || $0.id == split.anchorID } } ?? allRows
         let zone = DropZoneID.section(section)
@@ -138,7 +166,7 @@ struct SpaceView: View {
             VStack(spacing: 0) {
                 let content = Group {
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-                        rowView(row, zone: zone, split: split, isDropTarget: position == DropPosition(zone: zone, index: index, placement: .into))
+                        rowView(row, zone: zone, split: split, isDropTarget: position == DropPosition(zone: zone, index: index, placement: .into), rangeTabIDs: rangeTabIDs)
                             .padding(.leading, CGFloat(row.depth) * NookDesign.Spacing.folderIndent)
                             .transition(.asymmetric(
                                 insertion: .identity,
@@ -151,6 +179,7 @@ struct SpaceView: View {
                             // with the native floating card's 100ms landing animation.
                             .offset(y: dragSession.isFinishingDrag ? CGFloat(preview.rowOffset(for: row.id)) * NookDesign.Tab.stride : 0)
                             .animation(reduceMotion ? nil : NookDesign.Motion.tabReorder, value: dragSession.isFinishingDrag)
+                            .id(row.section == .pinned ? OutlineRowID.pinned(row.id) : OutlineRowID.openTab(row.id))
                     }
                 }
                 if dragSession.isDragging {
@@ -198,6 +227,25 @@ struct SpaceView: View {
         }
     }
 
+    private func extraOpenTabs(_ items: [Item], tabIDs: [UUID], split: SplitPair?) -> some View {
+        let zone = DropZoneID.openTabs(spaceID: spaceID)
+        let visible = items.filter { split?.contains($0.id) != true || $0.id == split?.anchorID }
+        return LazyVStack(spacing: 0) {
+            ForEach(visible) { item in
+                if let split, item.id == split.anchorID {
+                    SplitTabRow(left: split.left, right: split.right, zoneID: zone)
+                        .id(OutlineRowID.extraTab(item.id))
+                } else {
+                    draggable(item, in: zone) {
+                        SpaceTab(item: item, closesPage: true, rangeTabIDs: tabIDs)
+                    }
+                    .id(OutlineRowID.extraTab(item.id))
+                }
+            }
+        }
+        .animation(reduceMotion ? nil : NookDesign.Motion.tabClose, value: visible.map(\.id))
+    }
+
     private func emptySectionSlot(isActive: Bool) -> some View {
         NookDesign.Radius.shape(NookDesign.Radius.md)
             .strokeBorder(style: StrokeStyle(lineWidth: NookDesign.Size.hairlineWidth, dash: [NookDesign.Spacing.sm, NookDesign.Spacing.xs]))
@@ -227,27 +275,31 @@ struct SpaceView: View {
     }
 
     @ViewBuilder
-    private func rowView(_ row: Row, zone: DropZoneID, split: SplitPair?, isDropTarget: Bool) -> some View {
+    private func rowView(_ row: Row, zone: DropZoneID, split: SplitPair?, isDropTarget: Bool, rangeTabIDs: [UUID]?) -> some View {
         if let split, row.id == split.anchorID {
             SplitTabRow(left: split.left, right: split.right, zoneID: zone)
         } else {
-            let session = tabs.session(for: row.item.id)
-            let group = windowState.multiSelection.contains(row.id) ? tabs.selectedItems(in: windowState) : []
-            NookDragSourceView(
-                item: NookDragItem(tabId: row.item.id, title: tabs.title(for: row.item), urlString: tabs.currentURL(for: row.item)?.absoluteString ?? "",
-                                    count: group.contains(row.id) ? group.count : nil),
-                icon: row.item.isFolder ? Image(systemName: "folder.fill") : session?.favicon,
-                zoneID: zone,
-                manager: dragSession
-            ) {
+            draggable(row.item, in: zone) {
                 if row.item.isFolder {
                     TabFolderView(item: row.item, spaceID: spaceID, isDropTarget: isDropTarget)
                 } else {
-                    SpaceTab(item: row.item, hasChildren: row.hasChildren)
+                    SpaceTab(item: row.item, hasChildren: row.hasChildren, rangeTabIDs: rangeTabIDs)
                 }
             }
-            .id(row.item.id)
         }
+    }
+
+    private func draggable<Content: View>(_ item: Item, in zone: DropZoneID, @ViewBuilder content: @escaping () -> Content) -> some View {
+        let session = tabs.session(for: item.id)
+        let group = windowState.multiSelection.contains(item.id) ? tabs.selectedItems(in: windowState) : []
+        return NookDragSourceView(
+            item: NookDragItem(tabId: item.id, title: tabs.title(for: item), urlString: tabs.currentURL(for: item)?.absoluteString ?? "",
+                               count: group.contains(item.id) ? group.count : nil),
+            icon: item.isFolder ? Image(systemName: "folder.fill") : session?.favicon,
+            zoneID: zone,
+            manager: dragSession,
+            content: content
+        )
     }
 
     // MARK: - Split
@@ -261,12 +313,11 @@ struct SpaceView: View {
         func contains(_ id: UUID) -> Bool { id == left.id || id == right.id }
     }
 
-    /// The window's split pair, anchored at the left tab's row, or the right tab's when the left
-    /// has no visible row (a favorite, or inside a closed folder).
-    private func splitPair(in rows: [Row]) -> SplitPair? {
+    /// The window's split pair, anchored at the left tab's open row when available.
+    private func splitPair(in tabIDs: [UUID]) -> SplitPair? {
         guard let split = windowState.split,
               let left = tabs.item(split.leftItemID), let right = tabs.item(split.rightItemID),
-              let anchor = [left.id, right.id].first(where: { id in rows.contains { $0.id == id } })
+              let anchor = [left.id, right.id].first(where: tabIDs.contains)
         else { return nil }
         return SplitPair(left: left, right: right, anchorID: anchor)
     }
