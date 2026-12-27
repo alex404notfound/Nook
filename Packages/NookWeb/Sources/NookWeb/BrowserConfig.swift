@@ -80,6 +80,10 @@ public class BrowserConfiguration {
         config.userContentController.addUserScript(passkeySuppress)
         #endif
 
+        #if os(macOS)
+        config.userContentController.addUserScript(SilentAudioScript.userScript)
+        #endif
+
         return config
     }()
 
