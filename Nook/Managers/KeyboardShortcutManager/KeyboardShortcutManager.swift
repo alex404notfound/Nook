@@ -32,6 +32,13 @@ class KeyboardShortcutManager {
     /// Flag to prevent re-entrancy when forwarding events to WebView
     private var isForwardingEvent = false
 
+    private struct ScrollTarget {
+        weak var window: NSWindow?
+        weak var keyWindow: NSWindow?
+    }
+
+    @ObservationIgnored private var scrollTarget: ScrollTarget?
+
     /// All shortcuts for UI display (sorted by display name)
     var shortcuts: [KeyboardShortcut] {
         Array(shortcutMap.values).sorted { $0.action.displayName < $1.action.displayName }
@@ -61,6 +68,17 @@ class KeyboardShortcutManager {
         self.browserManager = manager
         self.windowRegistry = manager.windowRegistry
         self.websiteShortcutDetector.browserManager = manager
+    }
+
+    var keyBrowserWindow: BrowserWindowState? {
+        guard let keyWindow = NSApp.keyWindow, let windowRegistry else { return nil }
+        if let active = windowRegistry.activeWindow, active.window === keyWindow { return active }
+        return windowRegistry.windows.values.first { $0.window === keyWindow }
+    }
+
+    func focusAddressBar(in window: BrowserWindowState) {
+        let url = browserManager?.tabs.controllableSession(in: window)?.url
+        window.commandPalette?.open(prefill: url?.absoluteString ?? "", navigateCurrentTab: url != nil)
     }
 
     // MARK: - Persistence
@@ -202,25 +220,30 @@ class KeyboardShortcutManager {
 
     // MARK: - Shortcut Execution
 
-    func executeShortcut(_ event: NSEvent) -> Bool {
+    func executeShortcut(_ event: NSEvent, pointerWindowNumber: Int? = nil) -> Bool {
         // Prevent re-entrancy when forwarding events to WebView
-        guard !isForwardingEvent else {
+        guard !isForwardingEvent, let keyWindow = NSApp.keyWindow else {
             return false
         }
 
+        guard let keyCombination = KeyCombination(from: event),
+              let shortcut = shortcutMap[keyCombination.lookupKey], shortcut.isEnabled else {
+            scrollTarget = nil
+            return false
+        }
+
+        if shortcut.action != .closeTab { scrollTarget = nil }
+
         // A page or text field gets Undo first; whatever it leaves reaches the Undo menu item.
-        if Self.textHasFocus, let combo = KeyCombination(from: event), shortcutMap[combo.lookupKey]?.action == .undoCloseTab {
+        if shortcut.action == .undoCloseTab, Self.textHasFocus {
             return false
         }
 
         // If the key window is not a Nook browser window (e.g. Settings), let the event
         // pass through so standard macOS shortcuts (Cmd+W to close, etc.) work normally
-        if let keyWindow = NSApp.keyWindow,
-           !(windowRegistry?.windows.values.contains(where: { $0.window === keyWindow }) ?? false) {
-            guard let miniWindow = keyWindow as? MiniBrowserWindow,
-                  let keyCombination = KeyCombination(from: event),
-                  let shortcut = shortcutMap[keyCombination.lookupKey],
-                  shortcut.isEnabled else { return false }
+        guard let window = keyBrowserWindow else {
+            scrollTarget = nil
+            guard let miniWindow = keyWindow as? MiniBrowserWindow else { return false }
             return executeInMiniWindow(shortcut.action, miniWindow)
         }
 
@@ -260,54 +283,81 @@ class KeyboardShortcutManager {
             // Has modifiers - continue to check if it's a Nook shortcut
         }
         
-        guard let keyCombination = KeyCombination(from: event) else { 
-            return false
-        }
-        
+        guard let browserManager else { return false }
 
-        guard let shortcut = shortcutMap[keyCombination.lookupKey],
-              shortcut.isEnabled else {
-            return false
-        }
-        
-
-        // MARK: - Website Shortcut Conflict Resolution
-        // Check if this shortcut conflicts with a website shortcut
-        // Peek covers the tab the detector would look at, so its keys never yield to the site below.
-        if let windowId = windowRegistry?.activeWindow?.id,
-           browserManager?.peekManager.windowId != windowId || browserManager?.peekManager.page == nil {
-            let shouldPass = websiteShortcutDetector.shouldPassToWebsite(
-                keyCombination,
-                windowId: windowId,
-                nookActionName: shortcut.action.displayName,
-                allowPageReports: !Self.neverYieldedToPageReports.contains(shortcut.action)
-            )
-            
-            if shouldPass {
-                // First press: Forward event directly to the WebView
-                forwardEventToWebView(event)
-                return true // We handled it (by forwarding)
-            }
+        if shortcut.action == .closeTab,
+           let scrolledWindow = scrolledBrowserWindow(from: keyWindow, pointerWindowNumber: pointerWindowNumber) {
+            closeScrolledTab(in: scrolledWindow, whileKey: keyWindow)
+            return true
         }
 
-        // Read now: the action runs on the next turn of the run loop, when this event is gone.
-        lastShortcutWasControlTab = Self.isControlTab(event)
-        executeAction(shortcut.action)
+        // A palette or Peek overlay covers the page and keeps shortcuts in Nook.
+        let peek = browserManager.peekManager
+        if window.commandPalette?.isVisible != true,
+           peek.windowId != window.id || peek.page == nil,
+           let session = browserManager.tabs.controllableSession(in: window),
+           let webView = browserManager.getWebView(for: session.itemID, in: window.id),
+           webView.window === keyWindow,
+           let url = webView.url,
+           websiteShortcutDetector.shouldPassToWebsite(
+               keyCombination,
+               url: url,
+               windowId: window.id,
+               nookActionName: shortcut.action.displayName,
+               allowPageReports: !Self.neverYieldedToPageReports.contains(shortcut.action)
+           ) {
+            forwardEventToWebView(event, in: webView)
+            return true
+        }
+
+        executeAction(shortcut.action, in: window, isControlTab: Self.isControlTab(event))
         return true
     }
 
-    /// Whether the shortcut being run came from Control-Tab, which opens the tab switcher.
-    private var lastShortcutWasControlTab = false
-    
-    /// Forward a keyboard event directly to the active WebView
-    private func forwardEventToWebView(_ event: NSEvent) {
-        guard let windowState = windowRegistry?.activeWindow,
-              let tabId = windowState.selectedItemID,
-              let windowId = windowRegistry?.activeWindow?.id,
-              let webView = browserManager?.getWebView(for: tabId, in: windowId) else {
+    func noteScroll(in window: NSWindow?) {
+        guard let window, let keyWindow = NSApp.keyWindow, window !== keyWindow else {
+            scrollTarget = nil
             return
         }
-        
+        scrollTarget = ScrollTarget(window: window, keyWindow: keyWindow)
+    }
+
+    private func scrolledBrowserWindow(from keyWindow: NSWindow, pointerWindowNumber: Int?) -> BrowserWindowState? {
+        guard let scrollTarget else { return nil }
+        // A window can become covered without moving the pointer. Use the Window Server hit test.
+        guard scrollTarget.keyWindow === keyWindow,
+              let window = scrollTarget.window,
+              let state = windowRegistry?.windows.values.first(where: { $0.window === window }),
+              window.windowNumber == (pointerWindowNumber ?? NSWindow.windowNumber(
+                  at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0
+              )) else {
+            self.scrollTarget = nil
+            return nil
+        }
+        return state
+    }
+
+    private func closeScrolledTab(in window: BrowserWindowState, whileKey keyWindow: NSWindow) {
+        guard let selected = window.selectedItemID else { return }
+        DispatchQueue.main.async { [weak self, weak keyWindow] in
+            guard let self, let keyWindow, NSApp.keyWindow === keyWindow,
+                  self.windowRegistry?.windows[window.id] === window, window.selectedItemID == selected,
+                  let tabs = self.browserManager?.tabs else { return }
+            self.closeTab(in: window, tabs: tabs, closeEmptyWindow: false)
+        }
+    }
+
+    private func closeTab(in window: BrowserWindowState, tabs: TabsController, closeEmptyWindow: Bool) {
+        guard window.commandPalette?.isVisible != true else { return }
+        if let selected = window.selectedItemID {
+            // Closing a shared tab from its placeholder would close the live page elsewhere.
+            if !tabs.isPageShownElsewhere(selected, from: window) { tabs.close(selected) }
+        } else if closeEmptyWindow {
+            window.window?.performClose(nil)
+        }
+    }
+
+    private func forwardEventToWebView(_ event: NSEvent, in webView: WKWebView) {
         // Set flag to prevent re-entrancy
         isForwardingEvent = true
         defer { isForwardingEvent = false }
@@ -511,25 +561,26 @@ class KeyboardShortcutManager {
         return true
     }
 
-    private func executeAction(_ action: ShortcutAction) {
-        guard let browserManager = browserManager else { return }
-
+    private func executeAction(_ action: ShortcutAction, in window: BrowserWindowState, isControlTab: Bool) {
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
+            guard let self, let browserManager = self.browserManager, let windowRegistry = self.windowRegistry,
+                  let keyWindow = NSApp.keyWindow, window.window === keyWindow,
+                  windowRegistry.windows[window.id] === window else { return }
+            // The native focus notification can still be queued. BrowserManager commands
+            // that use the registry need the same window as this key press.
+            if windowRegistry.activeWindow !== window { windowRegistry.setActive(window) }
             let tabs = browserManager.tabs
-            let window = self.windowRegistry?.activeWindow
 
             switch action {
             // Navigation
             case .goBack:
                 // Use window-specific webview like the UI buttons do
-                if let window = self.windowRegistry?.activeWindow, let session = tabs.controllableSession(in: window) {
+                if let session = tabs.controllableSession(in: window) {
                     session.goBack(in: browserManager.getWebView(for: session.itemID, in: window.id))
                 }
             case .goForward:
                 // Use window-specific webview like the UI buttons do
-                if let window = self.windowRegistry?.activeWindow,
-                   let itemID = window.selectedItemID,
+                if let itemID = window.selectedItemID,
                    let webView = browserManager.getWebView(for: itemID, in: window.id) {
                     if webView.canGoForward {
                         webView.goForward()
@@ -543,24 +594,16 @@ class KeyboardShortcutManager {
 
             // Tab Management
             case .newTab:
-                self.windowRegistry?.activeWindow?.commandPalette?.open()
+                window.commandPalette?.open()
             case .closeTab:
-                if let window, !window.isCommandPaletteVisible {
-                    // With no tab open (the empty space), Cmd+W closes the window.
-                    if window.selectedItemID == nil {
-                        window.window?.performClose(nil)
-                    } else {
-                        tabs.closeSelected(in: window)
-                    }
-                }
+                self.closeTab(in: window, tabs: tabs, closeEmptyWindow: true)
             case .undoCloseTab:
-                if let window { tabs.reopenLastClosed(in: window) }
+                tabs.reopenLastClosed(in: window)
             case .nextTab, .previousTab:
-                guard let window else { break }
                 let step = action == .nextTab ? 1 : -1
                 // Control-Tab is Arc's switcher over recent tabs; any other key a person gave these
                 // actions keeps stepping through the sidebar in order.
-                if self.lastShortcutWasControlTab {
+                if isControlTab {
                     TabSwitcher.step(step, in: window, tabs: tabs)
                 } else if step > 0 {
                     tabs.selectNext(in: window)
@@ -569,21 +612,21 @@ class KeyboardShortcutManager {
                 }
             case .goToTab1, .goToTab2, .goToTab3, .goToTab4, .goToTab5, .goToTab6, .goToTab7, .goToTab8:
                 let tabIndex = Int(action.rawValue.components(separatedBy: "_").last ?? "0") ?? 1
-                if let window { tabs.select(index: tabIndex - 1, in: window) }
+                tabs.select(index: tabIndex - 1, in: window)
             case .goToLastTab:
-                if let window { tabs.selectLast(in: window) }
+                tabs.selectLast(in: window)
             case .duplicateTab:
-                if let window, let selected = window.selectedItemID { tabs.duplicate(selected, in: window) }
+                if let selected = window.selectedItemID { tabs.duplicate(selected, in: window) }
             case .toggleTopBarAddressView:
                 browserManager.toggleTopBarAddressView()
 
             // Space Management
             case .nextSpace:
-                if let window { tabs.selectNextSpace(in: window) }
+                tabs.selectNextSpace(in: window)
             case .previousSpace:
-                if let window { tabs.selectPreviousSpace(in: window) }
+                tabs.selectPreviousSpace(in: window)
             case .goToSpace1, .goToSpace2, .goToSpace3, .goToSpace4, .goToSpace5, .goToSpace6, .goToSpace7, .goToSpace8, .goToSpace9:
-                if let window, let index = action.spaceIndex { tabs.selectSpace(at: index, in: window) }
+                if let index = action.spaceIndex { tabs.selectSpace(at: index, in: window) }
 
             // Window Management
             case .newWindow:
@@ -597,7 +640,7 @@ class KeyboardShortcutManager {
 
             // Tools & Features
             case .openCommandPalette:
-                self.windowRegistry?.activeWindow?.commandPalette?.open()
+                window.commandPalette?.open()
             case .openDevTools:
                 browserManager.openWebInspector()
             case .openDevPanel:
@@ -609,12 +652,11 @@ class KeyboardShortcutManager {
             case .viewHistory:
                 browserManager.showHistory()
             case .expandAllFolders:
-                if let spaceID = window?.spaceID { tabs.setAllFolders(open: true, space: spaceID) }
+                if let spaceID = window.spaceID { tabs.setAllFolders(open: true, space: spaceID) }
 
             // NEW: Missing actions that were only in NookCommands
             case .focusAddressBar:
-                let currentURL = tabs.activeWindowSession?.url.absoluteString ?? ""
-                self.windowRegistry?.activeWindow?.commandPalette?.open(prefill: currentURL, navigateCurrentTab: true)
+                self.focusAddressBar(in: window)
             case .findInPage:
                 browserManager.showFindBar()
             case .zoomIn:
@@ -662,11 +704,34 @@ class KeyboardShortcutManager {
 
     // MARK: - Global Event Monitoring
 
-    nonisolated(unsafe) private var eventMonitor: Any?
+    @ObservationIgnored nonisolated(unsafe) private var eventMonitor: Any?
+    @ObservationIgnored nonisolated(unsafe) private var keyWindowObserver: NSObjectProtocol?
 
     private func setupGlobalMonitor() {
-        let monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
-            guard let self = self else { return event }
+        let mask: NSEvent.EventTypeMask = [.keyDown, .scrollWheel, .mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            guard let self else { return event }
+
+            switch event.type {
+            case .scrollWheel:
+                if event.momentumPhase.isEmpty,
+                   event.phase == .began || event.scrollingDeltaX != 0 || event.scrollingDeltaY != 0 {
+                    self.noteScroll(in: event.window)
+                }
+                return event
+            case .mouseMoved:
+                if let window = self.scrollTarget?.window {
+                    let location = event.locationInWindow
+                    let screenLocation = event.window?.convertPoint(toScreen: location) ?? location
+                    if !window.frame.contains(screenLocation) { self.scrollTarget = nil }
+                }
+                return event
+            case .keyDown:
+                break
+            default:
+                self.scrollTarget = nil
+                return event
+            }
 
             // Try to execute shortcut - if handled, consume event
             if self.executeShortcut(event) {
@@ -681,13 +746,18 @@ class KeyboardShortcutManager {
 
             return event // Pass through
         }
-        self.eventMonitor = monitor
+        keyWindowObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.scrollTarget = nil }
+        }
     }
 
     deinit {
         if let monitor = eventMonitor {
             NSEvent.removeMonitor(monitor as! NSObjectProtocol)
         }
+        if let keyWindowObserver { NotificationCenter.default.removeObserver(keyWindowObserver) }
     }
 }
 

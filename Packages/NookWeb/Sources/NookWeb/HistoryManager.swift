@@ -133,9 +133,9 @@ public final class HistoryManager {
 
     /// History rows whose page text matches every word of `query`, best match first.
     public func searchPageText(query: String, limit: Int) async -> [HistoryEntry] {
-        guard let pageText else { return [] }
+        guard let pageText, !Task.isCancelled else { return [] }
         let profile = currentProfileId
-        let urls = await pageText.search(query, limit: limit * 3).map(\.url)
+        let urls = await pageText.searchURLs(query, limit: limit * 3)
         guard !Task.isCancelled, !urls.isEmpty else { return [] }
         // Through the history store, so only rows this space can see come back.
         return Array(await storeTask.value.entries(forURLs: urls, profile: profile).prefix(limit))

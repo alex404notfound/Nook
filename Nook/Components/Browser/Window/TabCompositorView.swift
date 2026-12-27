@@ -37,8 +37,13 @@ class TabCompositorManager: ObservableObject {
     weak var browserManager: BrowserManager?
 
     var allowsBackgroundWarming: Bool {
-        !ProcessInfo.processInfo.isLowPowerModeEnabled
-            && (lastMemoryPressureTime.map { Date().timeIntervalSince($0) >= 60 } ?? true)
+        guard !ProcessInfo.processInfo.isLowPowerModeEnabled,
+              lastMemoryPressureTime.map({ Date().timeIntervalSince($0) >= 60 }) ?? true
+        else { return false }
+        // A speculative load must not evict another tab or use the grace period to exceed the cap.
+        guard let limit = mode.maxLoadedTabs else { return true }
+        guard let tabs else { return false }
+        return tabs.sessions.filter(canUnloadInactive).count < limit
     }
 
     private(set) var mode: TabManagementMode = .standard
@@ -203,12 +208,7 @@ class TabCompositorManager: ObservableObject {
         if session.hasPiPActive || session.hasActiveOrRecentAudio() {
             return false
         }
-        var views = browserManager?.webViewCoordinator?.getAllWebViews(for: session.itemID) ?? []
-        if let primary = session.webView { views.append(primary) }
-        if views.contains(where: { $0.cameraCaptureState != .none || $0.microphoneCaptureState != .none }) {
-            return false
-        }
-        return !isPinned(session.itemID)
+        return !isPinned(session.itemID) && !tabs.isCapturingMedia(session)
     }
 
     /// Higher keeps the page longer.
@@ -249,6 +249,7 @@ class TabCompositorManager: ObservableObject {
         }
         lastMemoryPressureTime = now
         lastMemoryPressureWasCritical = critical
+        browserManager?.cancelStartupWarming()
 
         guard let tabs else { return }
         let sessions = tabs.sessions
@@ -296,6 +297,7 @@ class TabCompositorManager: ObservableObject {
 
     private func handleAppDidResignActive() {
         guard mode.unloadsOnBackground, let sessions = tabs?.sessions else { return }
+        browserManager?.cancelStartupWarming()
         sessions.filter(canUnloadInactive).forEach { evict($0, reason: .background) }
     }
 

@@ -197,9 +197,7 @@ extension PageSession {
             }
 
             // Fetch favicon for new URL
-            Task { @MainActor [weak self] in
-                await self?.fetchAndSetFavicon(for: url)
-            }
+            requestFavicon(for: url)
 
             // The store coalesces writes, so SPA URL changes report directly.
             controller?.pageCommitted(itemID: itemID, url: url)

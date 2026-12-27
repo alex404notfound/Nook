@@ -170,11 +170,10 @@ struct NookCommands: Commands {
             
             Divider()
             Button("Open Command Bar") {
-                let currentURL = browserManager.tabs.activeWindowSession?.url.absoluteString ?? ""
-                windowRegistry.activeWindow?.commandPalette?.open(prefill: currentURL, navigateCurrentTab: true)
+                if let window = shortcutManager.keyBrowserWindow { shortcutManager.focusAddressBar(in: window) }
             }
             .modifier(dynamicShortcut(.focusAddressBar))
-            .disabled(browserManager.tabs.activeWindowSession == nil)
+            .disabled(shortcutManager.keyBrowserWindow == nil)
 
             Button("Copy Current URL") {
                 browserManager.copyCurrentURL()

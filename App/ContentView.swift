@@ -45,10 +45,11 @@ struct ContentView: View {
             .background(WindowFocusBridge(windowState: windowState, windowRegistry: windowRegistry))
             .frame(minWidth: 470, minHeight: 382)
             .onAppear {
-                // Set CommandPalette reference for global shortcuts
+                // BrowserManager registers programmatic windows before creating the hosting view.
+                // SwiftUI can deliver its first appearance after the window has already closed.
+                if let providedWindowState, windowRegistry.windows[providedWindowState.id] !== providedWindowState { return }
                 windowState.commandPalette = commandPalette
-                // Register this window state with the registry
-                windowRegistry.register(windowState)
+                if providedWindowState == nil { windowRegistry.register(windowState) }
                 windowRegisteredAction?()
             }
             .onDisappear {
@@ -104,8 +105,9 @@ private struct WindowFocusBridge: NSViewRepresentable {
 
             // Store NSWindow reference on the window state so other systems
             // (e.g. KeyboardShortcutManager) can identify browser windows
-            Task { @MainActor in
-                windowState.window = window
+            Task { @MainActor [weak self] in
+                guard let self, self.window === window else { return }
+                self.windowState.window = window
             }
 
             window.setUpAsPageWindow()
@@ -115,9 +117,8 @@ private struct WindowFocusBridge: NSViewRepresentable {
                 object: window,
                 queue: .main
             ) { [weak self] _ in
-                guard let self else { return }
-                Task { @MainActor in
-                    self.windowRegistry.setActive(self.windowState)
+                Task { @MainActor [weak self] in
+                    self?.activateIfKey()
                 }
             }
 
@@ -135,10 +136,15 @@ private struct WindowFocusBridge: NSViewRepresentable {
             }
 
             if window.isKeyWindow {
-                Task { @MainActor in
-                    windowRegistry.setActive(windowState)
+                Task { @MainActor [weak self] in
+                    self?.activateIfKey()
                 }
             }
+        }
+
+        @MainActor private func activateIfKey() {
+            guard window?.isKeyWindow == true, windowRegistry.activeWindow !== windowState else { return }
+            windowRegistry.setActive(windowState)
         }
 
         func detach() {

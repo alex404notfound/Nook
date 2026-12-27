@@ -31,7 +31,7 @@ final class PiPManager: NSObject {
     func requestPiP(for session: PageSession, webView: WKWebView? = nil) {
         guard let webView = webView ?? session.assignedWebView else { return }
         automaticItems.remove(session.itemID)
-        webView.evaluateJavaScript(Self.presentationScript(nil))
+        present(nil, in: webView)
     }
 
     /// `hasPiPActive` follows WebKit's own events (`pipStateChange`), not this request, since
@@ -39,14 +39,14 @@ final class PiPManager: NSObject {
     func setPiP(_ on: Bool, for session: PageSession, webView: WKWebView? = nil) {
         guard let webView = webView ?? session.assignedWebView else { return }
         if !on { automaticItems.remove(session.itemID) }
-        webView.evaluateJavaScript(Self.presentationScript(on))
+        present(on, in: webView)
     }
 
     /// Entered for the user, so `leaveAutomatic` can undo it when they come back. `screened`
     /// applies the rules that keep feed autoplay and reels out.
     func enterAutomatically(_ session: PageSession, webView: WKWebView, screened: Bool) {
         automaticItems.insert(session.itemID)
-        webView.evaluateJavaScript(Self.presentationScript(true, screened: screened))
+        present(true, in: webView, automatic: true, screened: screened)
     }
 
     func leaveAutomatic(_ session: PageSession) {
@@ -54,18 +54,27 @@ final class PiPManager: NSObject {
         setPiP(false, for: session)
     }
 
+    private func present(_ on: Bool?, in webView: WKWebView, automatic: Bool = false, screened: Bool = false) {
+        let script = Self.presentationScript(on, automatic: automatic, screened: screened)
+        webView.evaluateJavaScript(script, in: nil, in: PageSession.pipStateWorld)
+    }
+
     /// `on` nil toggles.
-    static func presentationScript(_ on: Bool?, screened: Bool = false) -> String {
+    static func presentationScript(_ on: Bool?, automatic: Bool = false, screened: Bool = false) -> String {
         let mode = on.map { $0 ? "'picture-in-picture'" : "'inline'" }
             ?? "(v.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture')"
         return """
         (function() {
             \(SidebarPiPController.pickerScript)
             const v = nookPickVideo();
-            if (!v || v.disablePictureInPicture || typeof v.webkitSetPresentationMode !== 'function'
-                || !v.webkitSupportsPresentationMode('picture-in-picture')) return false;
+            if (!v || typeof v.webkitSetPresentationMode !== 'function') return false;
+            const mode = \(mode);
+            // WebKit can honor a browser command even when the player hides its own PiP control.
+            // Respect the player's opt-out for automatic entry and always allow returning inline.
+            \(automatic ? "if (v.disablePictureInPicture) return false;" : "")
+            if (mode === 'picture-in-picture' && !v.webkitSupportsPresentationMode?.(mode)) return false;
             \(screened ? "if (nookRefusesAutomatic(v)) return false;" : "")
-            v.webkitSetPresentationMode(\(mode));
+            v.webkitSetPresentationMode(mode);
             return true;
         })();
         """

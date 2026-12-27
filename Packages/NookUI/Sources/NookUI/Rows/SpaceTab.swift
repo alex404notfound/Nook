@@ -22,6 +22,8 @@ public struct SpaceTab: View {
     var hasChildren = false
     private let closesPage: Bool
     private let rangeTabIDs: [UUID]?
+    private let highlightsSelection: Bool
+    private let multiSelected: Bool?
 
     @State private var isHovering: Bool = false
     @State private var isCloseHovering: Bool = false
@@ -43,13 +45,17 @@ public struct SpaceTab: View {
         menuContext: TabMenuContext = .sidebar,
         hasChildren: Bool = false,
         closesPage: Bool = false,
-        rangeTabIDs: [UUID]? = nil
+        rangeTabIDs: [UUID]? = nil,
+        highlightsSelection: Bool = true,
+        multiSelected: Bool? = nil
     ) {
         self.item = item
         self.menuContext = menuContext
         self.hasChildren = hasChildren
         self.closesPage = closesPage
         self.rangeTabIDs = rangeTabIDs
+        self.highlightsSelection = highlightsSelection
+        self.multiSelected = multiSelected
     }
 
     /// The folder row's chevron; clicking it collapses the trail without selecting the tab.
@@ -208,7 +214,7 @@ public struct SpaceTab: View {
                         .strokeBorder(accentColor, lineWidth: NookDesign.Size.hairlineWidth)
                 }
             }
-            .nookTabSurface(selected: isCurrentTab || isMultiSelected, hovered: isHovering)
+            .nookTabSurface(selected: (highlightsSelection && isCurrentTab) || isMultiSelected, hovered: isHovering)
             // Developer Mode on this tab's site, marked as Arc marks it.
             .overlay {
                 if nookSettings.isDeveloperSite(tabs.currentURL(for: item)?.host) {
@@ -253,7 +259,8 @@ public struct SpaceTab: View {
     }
 
     private var isMultiSelected: Bool {
-        windowState.multiSelection.contains(item.id) && tabs.selectedItems(in: windowState).contains(item.id)
+        if let multiSelected { return multiSelected }
+        return windowState.multiSelection.contains(item.id) && tabs.selectedItems(in: windowState).contains(item.id)
     }
 
     /// Whether the key is down for the click being handled.

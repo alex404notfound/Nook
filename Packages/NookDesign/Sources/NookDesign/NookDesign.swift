@@ -26,8 +26,8 @@ public enum NookDesign {
         public static let lg: CGFloat = 12     // essentials tile, card, settings group
         public static let xl: CGFloat = 16     // dialog, toast
         public static let xxl: CGFloat = 24    // command palette
-        /// The website frame. Concentric with the macOS window corner (about 22) across the 8pt inset.
-        public static let page: CGFloat = 14
+        /// Keep the inset page concentric with the approximately 22pt macOS window corner.
+        public static let page: CGFloat = max(0, 22 - Chrome.pageInset)
 
         public static func shape(_ radius: CGFloat) -> RoundedRectangle {
             RoundedRectangle(cornerRadius: radius, style: .continuous)

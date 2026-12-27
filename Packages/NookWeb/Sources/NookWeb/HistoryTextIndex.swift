@@ -84,20 +84,35 @@ public actor HistoryTextIndex {
 
     /// Pages whose title or text holds every word of `query` as a prefix, best bm25 first, then newest.
     public func search(_ query: String, limit: Int) -> [PageTextMatch] {
-        guard limit > 0, let match = Self.matchExpression(for: query), let db = open(create: false) else { return [] }
+        search(query, limit: limit, columns: "p.url, p.title, snippet(page_fts, -1, '', '', '…', 12)") { stmt in
+            PageTextMatch(url: Self.text(stmt, 0), title: Self.text(stmt, 1), snippet: Self.text(stmt, 2))
+        }
+    }
+
+    /// The palette gets its titles from the profile-filtered history rows. Skip snippet generation.
+    func searchURLs(_ query: String, limit: Int) -> [String] {
+        search(query, limit: limit, columns: "p.url") { Self.text($0, 0) }
+    }
+
+    private func search<Row>(_ query: String, limit: Int, columns: StaticString, read: (OpaquePointer) -> Row) -> [Row] {
+        guard !Task.isCancelled, limit > 0, let match = Self.matchExpression(for: query),
+              let db = open(create: false) else { return [] }
         let sql = """
-            SELECT p.url, p.title, snippet(page_fts, -1, '', '', '…', 12)
+            SELECT \(columns)
             FROM page_fts JOIN pages p ON p.rowid = page_fts.rowid
             WHERE page_fts MATCH ? ORDER BY bm25(page_fts), p.visitedAt DESC LIMIT ?
             """
-        var results: [PageTextMatch] = []
+        // A newer keystroke may arrive while SQLite is ranking matches before the first row.
+        sqlite3_progress_handler(db, 1000, { _ in Task.isCancelled ? 1 : 0 }, nil)
+        defer { sqlite3_progress_handler(db, 0, nil, nil) }
+        var results: [Row] = []
         run(db, sql, bind: { stmt in
             sqlite3_bind_text(stmt, 1, match, -1, Self.transient)
-            sqlite3_bind_int(stmt, 2, Int32(limit))
+            sqlite3_bind_int(stmt, 2, Int32(clamping: limit))
         }, row: { stmt in
-            results.append(PageTextMatch(url: Self.text(stmt, 0), title: Self.text(stmt, 1), snippet: Self.text(stmt, 2)))
+            results.append(read(stmt))
         })
-        return results
+        return Task.isCancelled ? [] : results
     }
 
     /// Each word as a quoted prefix term, so no FTS5 operator or quote in the query can reach the parser.
@@ -171,6 +186,7 @@ public actor HistoryTextIndex {
         while true {
             let rc = sqlite3_step(stmt)
             if rc == SQLITE_ROW { row(stmt); continue }
+            if rc == SQLITE_INTERRUPT && Task.isCancelled { return }
             if rc != SQLITE_DONE {
                 Self.logger.error("Page text index step failed: \(String(cString: sqlite3_errmsg(db)), privacy: .public)")
             }

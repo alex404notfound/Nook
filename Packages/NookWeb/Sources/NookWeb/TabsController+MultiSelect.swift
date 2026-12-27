@@ -13,24 +13,21 @@ extension TabsController {
     /// The window's multi-selected tabs in sidebar order. Empty unless two or more are visible.
     public func selectedItems(in window: BrowserWindowState) -> [UUID] {
         guard let spaceID = window.spaceID, window.multiSelection.ids.count > 1 else { return [] }
-        let rows = rows(space: spaceID)
         #if os(macOS)
-        let regular = Set(rows.filter { $0.section == .tabs }.map(\.id))
-        let extra = openTabs(inSpace: spaceID).map(\.id).filter { !regular.contains($0) }
-        let projected = Set(extra)
-        let order = extra + rows.map(\.id).filter { !projected.contains($0) }
+        return sidebarRows(space: spaceID).selectedItems(in: window.multiSelection.ids)
         #else
-        let order = rows.map(\.id)
-        #endif
+        let order = rows(space: spaceID).map(\.id)
         let ids = order.filter(window.multiSelection.contains)
         return ids.count > 1 ? ids : []
+        #endif
     }
 
     /// The visible tab rows of the section holding `itemID`, for a Shift-click range.
     public func sectionTabIDs(containing itemID: UUID, in window: BrowserWindowState) -> [UUID] {
-        guard let spaceID = window.spaceID,
-              let section = rows(space: spaceID).first(where: { $0.id == itemID })?.section else { return [] }
-        return rows(space: spaceID).filter { $0.section == section && !$0.item.isFolder }.map(\.id)
+        guard let spaceID = window.spaceID else { return [] }
+        let rows = rows(space: spaceID)
+        guard let section = rows.first(where: { $0.id == itemID })?.section else { return [] }
+        return rows.filter { $0.section == section && !$0.item.isFolder }.map(\.id)
     }
 
     public func pin(_ itemIDs: [UUID], to parent: Parent) {

@@ -10,6 +10,17 @@ import SwiftUI
 import NookDesign
 
 struct ToolExecutionGlowView: View {
+    @Environment(\.appearsActive) private var appearsActive
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if appearsActive && !reduceMotion {
+            AnimatedToolGlow()
+        }
+    }
+}
+
+private struct AnimatedToolGlow: View {
     @State private var rotation1: Double = 0
     @State private var rotation2: Double = 0
     @State private var rotation3: Double = 0

@@ -714,7 +714,7 @@ struct TabCompositorWrapper: NSViewRepresentable {
             if previousCurrentId != currentId {
                 windowState.endTabSwitch()
                 DispatchQueue.main.async {
-                    guard let window = nsView.window else { return }
+                    guard let window = nsView.window, windowState.commandPalette?.isVisible != true else { return }
                     for subview in nsView.subviews.reversed() {
                         if subview is SplitDropCaptureView { continue }
                         if let webView = subview as? WKWebView, !webView.isHidden {
@@ -744,6 +744,8 @@ struct TabCompositorWrapper: NSViewRepresentable {
     }
 
     private func updateCompositor(_ containerView: NSView) {
+        // SwiftUI can attach the container before layout. The frame observer retries at real size.
+        guard !containerView.bounds.isEmpty else { return }
         // Non-destructive compositor: avoid removing/re-adding WKWebViews that are
         // already correctly positioned. Removing a WKWebView from its superview
         // disconnects its GPU video surface, causing black flashes during playback.
@@ -885,51 +887,6 @@ struct TabCompositorWrapper: NSViewRepresentable {
         }
     }
 
-    static func createUnevenRoundedRectPath(
-        rect: CGRect,
-        topLeadingRadius: CGFloat,
-        bottomLeadingRadius: CGFloat,
-        bottomTrailingRadius: CGFloat,
-        topTrailingRadius: CGFloat
-    ) -> CGPath {
-        let path = CGMutablePath()
-        
-        let minX = rect.minX
-        let minY = rect.minY
-        let maxX = rect.maxX
-        let maxY = rect.maxY
-        
-        // Start from top-left, move clockwise
-        path.move(to: CGPoint(x: minX + topLeadingRadius, y: maxY))
-        
-        // Top edge to top-right corner
-        path.addLine(to: CGPoint(x: maxX - topTrailingRadius, y: maxY))
-        if topTrailingRadius > 0 {
-            path.addArc(tangent1End: CGPoint(x: maxX, y: maxY), tangent2End: CGPoint(x: maxX, y: maxY - topTrailingRadius), radius: topTrailingRadius)
-        }
-        
-        // Right edge to bottom-right corner
-        path.addLine(to: CGPoint(x: maxX, y: minY + bottomTrailingRadius))
-        if bottomTrailingRadius > 0 {
-            path.addArc(tangent1End: CGPoint(x: maxX, y: minY), tangent2End: CGPoint(x: maxX - bottomTrailingRadius, y: minY), radius: bottomTrailingRadius)
-        }
-        
-        // Bottom edge to bottom-left corner
-        path.addLine(to: CGPoint(x: minX + bottomLeadingRadius, y: minY))
-        if bottomLeadingRadius > 0 {
-            path.addArc(tangent1End: CGPoint(x: minX, y: minY), tangent2End: CGPoint(x: minX, y: minY + bottomLeadingRadius), radius: bottomLeadingRadius)
-        }
-        
-        // Left edge to top-left corner
-        path.addLine(to: CGPoint(x: minX, y: maxY - topLeadingRadius))
-        if topLeadingRadius > 0 {
-            path.addArc(tangent1End: CGPoint(x: minX, y: maxY), tangent2End: CGPoint(x: minX + topLeadingRadius, y: maxY), radius: topLeadingRadius)
-        }
-        
-        path.closeSubpath()
-        return path
-    }
-
     private func setupHoverCallbacks(for session: PageSession) {
         // Set up link hover callback
         session.onLinkHover = { [self] href in
@@ -968,7 +925,8 @@ struct TabCompositorWrapper: NSViewRepresentable {
     }
 
     private func webView(for session: PageSession, windowId: UUID) -> WKWebView {
-        // One view per window: the session's primary in the first window, clones elsewhere.
+        // Restoring a hidden split can recreate its second pane here without selecting it.
+        if session.isUnloaded { browserManager.compositorManager.markTabAccessed(session.itemID) }
         guard let coordinator = browserManager.webViewCoordinator else { return session.activeWebView }
         return coordinator.createWebView(for: session, in: windowId)
     }

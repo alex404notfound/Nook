@@ -3,7 +3,7 @@
 //  PageSession+Navigation.swift
 //  Nook
 //
-//  Navigation delegate, downloads and find in page for a PageSession.
+//  Navigation delegate and downloads for a PageSession.
 //
 
 import OSLog
@@ -51,6 +51,9 @@ extension PageSession: WKNavigationDelegate {
         _ webView: WKWebView,
         didCommit navigation: WKNavigation!
     ) {
+        #if os(macOS)
+        webView.updateDocsTimerWorkaround()
+        #endif
         loadingState = .didCommit
         loadError = nil
         nookBeganNavigation = false
@@ -80,8 +83,6 @@ extension PageSession: WKNavigationDelegate {
             controller?.sessionDelegate?.navigateAcrossWindows(itemID, to: newURL)
             // At commit, before first paint, so a zoomed site never flashes at 100%.
             controller?.sessionDelegate?.loadZoom(for: itemID)
-            // Update website shortcut detector with new URL; it follows the window's tab, not Peek.
-            if !isDetached { controller?.sessionDelegate?.shortcutDetectorDidNavigate(to: newURL) }
             // Grant extension access to the committed URL. This is critical for
             // server-side redirects (e.g. appstoreconnect.apple.com → idmsa.apple.com)
             // where decidePolicyFor only granted access to the initial URL, not the
@@ -157,9 +158,7 @@ extension PageSession: WKNavigationDelegate {
 
         // Fetch favicon after page loads
         if let currentURL = webView.url {
-            Task { @MainActor in
-                await self.fetchAndSetFavicon(for: currentURL)
-            }
+            requestFavicon(for: currentURL)
         }
 
         injectPageObservers(into: webView)
@@ -324,6 +323,10 @@ extension PageSession: WKNavigationDelegate {
         decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
     ) {
         if navigationAction.targetFrame?.isMainFrame == true, let url = navigationAction.request.url {
+            #if os(macOS)
+            // Popups and extension-backed views can bring their own configuration.
+            preferences.preferredContentMode = .desktop
+            #endif
             applyProtection(to: preferences, for: url)
         }
         self.webView(webView, decidePolicyFor: navigationAction) { decisionHandler($0, preferences) }
@@ -625,319 +628,6 @@ extension PageSession {
                 self?.controller?.history?.recordPageText(url: url, title: parts[0], body: parts[1])
             }
         }
-    }
-}
-
-// MARK: - Find in Page
-extension PageSession {
-    public typealias FindResult = Result<(matchCount: Int, currentIndex: Int), Error>
-    public typealias FindCompletion = @Sendable (FindResult) -> Void
-
-    public func findInPage(_ text: String, completion: @escaping FindCompletion) {
-        // Use the WebView that's actually visible in the current window
-        let targetWebView: WKWebView?
-        if let activeWindowId = controller?.windowRegistry.activeWindow?.id,
-            let found = controller?.webViews?.webView(for: self.itemID, in: activeWindowId)
-        {
-            targetWebView = found
-        } else {
-            targetWebView = primaryWebView
-        }
-
-        guard let webView = targetWebView else {
-            completion(
-                .failure(
-                    NSError(
-                        domain: "PageSession", code: -1,
-                        userInfo: [NSLocalizedDescriptionKey: "WebView not available"])))
-            return
-        }
-
-        // First clear any existing highlights
-        clearFindInPage()
-
-        // If text is empty, return no matches
-        guard !text.isEmpty else {
-            completion(.success((matchCount: 0, currentIndex: 0)))
-            return
-        }
-
-        // Use JavaScript to search and highlight text. The query arrives as the
-        // `searchText` argument, never as part of the script source.
-        let script = """
-            return (function() {
-                // Check if document is ready
-                if (!document.body) {
-                    return { matchCount: 0, currentIndex: 0, error: 'Document not ready' };
-                }
-
-                // Remove existing highlights
-                var existingHighlights = document.querySelectorAll('.nook-find-highlight');
-                existingHighlights.forEach(function(el) {
-                    var parent = el.parentNode;
-                    parent.replaceChild(document.createTextNode(el.textContent), el);
-                    parent.normalize();
-                });
-
-                var matchCount = 0;
-
-                // Create a tree walker to find text nodes
-                var walker = document.createTreeWalker(
-                    document.body,
-                    NodeFilter.SHOW_TEXT,
-                    {
-                        acceptNode: function(node) {
-                            // Skip script and style elements
-                            var parent = node.parentElement;
-                            if (parent && (parent.tagName === 'SCRIPT' || parent.tagName === 'STYLE')) {
-                                return NodeFilter.FILTER_REJECT;
-                            }
-                            return NodeFilter.FILTER_ACCEPT;
-                        }
-                    }
-                );
-
-                var textNodes = [];
-                var node;
-                while (node = walker.nextNode()) {
-                    textNodes.push(node);
-                }
-
-                // Search and highlight. DOM calls only: page text must never be
-                // parsed as HTML.
-                var escaped = searchText.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');
-                textNodes.forEach(function(textNode) {
-                    var regex = new RegExp(escaped, 'gi');
-                    var ranges = [];
-                    var m;
-                    while ((m = regex.exec(textNode.data)) !== null) {
-                        ranges.push([m.index, m[0].length]);
-                    }
-                    matchCount += ranges.length;
-
-                    // Split from the end so earlier offsets stay valid
-                    for (var i = ranges.length - 1; i >= 0; i--) {
-                        var match = textNode.splitText(ranges[i][0]);
-                        match.splitText(ranges[i][1]);
-                        var span = document.createElement('span');
-                        span.className = 'nook-find-highlight';
-                        span.style.backgroundColor = 'yellow';
-                        span.style.color = 'black';
-                        match.parentNode.replaceChild(span, match);
-                        span.appendChild(match);
-                    }
-                });
-
-                // Scroll to first match
-                var firstHighlight = document.querySelector('.nook-find-highlight');
-                if (firstHighlight) {
-                    firstHighlight.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                    firstHighlight.style.backgroundColor = 'orange';
-                }
-
-                return { matchCount: matchCount, currentIndex: matchCount > 0 ? 1 : 0 };
-            })();
-            """
-
-        webView.callAsyncJavaScript(script, arguments: ["searchText": text], in: nil, in: .page) { result in
-            let value: Any
-            switch result {
-            case .success(let v): value = v
-            case .failure(let error):
-                completion(.failure(error))
-                return
-            }
-
-            if let dict = value as? [String: Any],
-                let matchCount = dict["matchCount"] as? Int,
-                let currentIndex = dict["currentIndex"] as? Int
-            {
-                completion(.success((matchCount: matchCount, currentIndex: currentIndex)))
-            } else {
-                completion(.success((matchCount: 0, currentIndex: 0)))
-            }
-        }
-    }
-
-    public func findNextInPage(completion: @escaping FindCompletion) {
-        // Use the WebView that's actually visible in the current window
-        let targetWebView: WKWebView?
-        if let activeWindowId = controller?.windowRegistry.activeWindow?.id,
-            let found = controller?.webViews?.webView(for: self.itemID, in: activeWindowId)
-        {
-            targetWebView = found
-        } else {
-            targetWebView = primaryWebView
-        }
-
-        guard let webView = targetWebView else {
-            completion(
-                .failure(
-                    NSError(
-                        domain: "PageSession", code: -1,
-                        userInfo: [NSLocalizedDescriptionKey: "WebView not available"])))
-            return
-        }
-
-        let script = """
-            (function() {
-                var highlights = document.querySelectorAll('.nook-find-highlight');
-                if (highlights.length === 0) {
-                    return { matchCount: 0, currentIndex: 0 };
-                }
-
-                // Find current active highlight
-                var currentActive = document.querySelector('.nook-find-highlight.active');
-                var currentIndex = 0;
-
-                if (currentActive) {
-                    // Remove active class from current
-                    currentActive.classList.remove('active');
-                    currentActive.style.backgroundColor = 'yellow';
-
-                    // Find next highlight
-                    var nextIndex = Array.from(highlights).indexOf(currentActive) + 1;
-                    if (nextIndex >= highlights.length) {
-                        nextIndex = 0; // Wrap to beginning
-                    }
-                    currentIndex = nextIndex + 1;
-                } else {
-                    // No active highlight, make first one active
-                    currentIndex = 1;
-                }
-
-                // Set new active highlight
-                var activeIndex = currentIndex - 1;
-                if (activeIndex >= 0 && activeIndex < highlights.length) {
-                    var activeHighlight = highlights[activeIndex];
-                    activeHighlight.classList.add('active');
-                    activeHighlight.style.backgroundColor = 'orange';
-                    activeHighlight.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                }
-
-                return { matchCount: highlights.length, currentIndex: currentIndex };
-            })();
-            """
-
-        webView.evaluateJavaScript(script) { result, error in
-            if let error = error {
-                completion(.failure(error))
-                return
-            }
-
-            if let dict = result as? [String: Any],
-                let matchCount = dict["matchCount"] as? Int,
-                let currentIndex = dict["currentIndex"] as? Int
-            {
-                completion(.success((matchCount: matchCount, currentIndex: currentIndex)))
-            } else {
-                completion(.success((matchCount: 0, currentIndex: 0)))
-            }
-        }
-    }
-
-    public func findPreviousInPage(completion: @escaping FindCompletion) {
-        // Use the WebView that's actually visible in the current window
-        let targetWebView: WKWebView?
-        if let activeWindowId = controller?.windowRegistry.activeWindow?.id,
-            let found = controller?.webViews?.webView(for: self.itemID, in: activeWindowId)
-        {
-            targetWebView = found
-        } else {
-            targetWebView = primaryWebView
-        }
-
-        guard let webView = targetWebView else {
-            completion(
-                .failure(
-                    NSError(
-                        domain: "PageSession", code: -1,
-                        userInfo: [NSLocalizedDescriptionKey: "WebView not available"])))
-            return
-        }
-
-        let script = """
-            (function() {
-                var highlights = document.querySelectorAll('.nook-find-highlight');
-                if (highlights.length === 0) {
-                    return { matchCount: 0, currentIndex: 0 };
-                }
-
-                // Find current active highlight
-                var currentActive = document.querySelector('.nook-find-highlight.active');
-                var currentIndex = 0;
-
-                if (currentActive) {
-                    // Remove active class from current
-                    currentActive.classList.remove('active');
-                    currentActive.style.backgroundColor = 'yellow';
-
-                    // Find previous highlight
-                    var prevIndex = Array.from(highlights).indexOf(currentActive) - 1;
-                    if (prevIndex < 0) {
-                        prevIndex = highlights.length - 1; // Wrap to end
-                    }
-                    currentIndex = prevIndex + 1;
-                } else {
-                    // No active highlight, make last one active
-                    currentIndex = highlights.length;
-                }
-
-                // Set new active highlight
-                var activeIndex = currentIndex - 1;
-                if (activeIndex >= 0 && activeIndex < highlights.length) {
-                    var activeHighlight = highlights[activeIndex];
-                    activeHighlight.classList.add('active');
-                    activeHighlight.style.backgroundColor = 'orange';
-                    activeHighlight.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                }
-
-                return { matchCount: highlights.length, currentIndex: currentIndex };
-            })();
-            """
-
-        webView.evaluateJavaScript(script) { result, error in
-            if let error = error {
-                completion(.failure(error))
-                return
-            }
-
-            if let dict = result as? [String: Any],
-                let matchCount = dict["matchCount"] as? Int,
-                let currentIndex = dict["currentIndex"] as? Int
-            {
-                completion(.success((matchCount: matchCount, currentIndex: currentIndex)))
-            } else {
-                completion(.success((matchCount: 0, currentIndex: 0)))
-            }
-        }
-    }
-
-    public func clearFindInPage() {
-        // Use the WebView that's actually visible in the current window
-        let targetWebView: WKWebView?
-        if let activeWindowId = controller?.windowRegistry.activeWindow?.id,
-            let found = controller?.webViews?.webView(for: self.itemID, in: activeWindowId)
-        {
-            targetWebView = found
-        } else {
-            targetWebView = primaryWebView
-        }
-
-        guard let webView = targetWebView else { return }
-
-        let script = """
-            (function() {
-                var highlights = document.querySelectorAll('.nook-find-highlight');
-                highlights.forEach(function(el) {
-                    var parent = el.parentNode;
-                    parent.replaceChild(document.createTextNode(el.textContent), el);
-                    parent.normalize();
-                });
-            })();
-            """
-
-        webView.evaluateJavaScript(script) { _, _ in }
     }
 }
 

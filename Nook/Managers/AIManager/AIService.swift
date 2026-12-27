@@ -33,8 +33,12 @@ class AIService {
     var messages: [ChatMessage] = []
     var isLoading: Bool = false
     var streamingText: String = ""
-    var isExecutingTools: Bool = false
-    var currentToolName: String? = nil
+    private(set) var currentToolName: String?
+    var isExecutingTools: Bool { currentToolName != nil }
+    var executingToolWindowID: UUID? {
+        isExecutingTools && !awaitingToolApproval ? browserToolExecutor?.windowState?.id : nil
+    }
+    private var awaitingToolApproval = false
 
     // References set externally after init
     weak var browserManager: BrowserManager?
@@ -202,9 +206,6 @@ class AIService {
             )
 
             var iterations = 0
-            if response.finishReason == .toolCalls {
-                isExecutingTools = true
-            }
             while response.finishReason == .toolCalls && iterations < maxToolIterations {
                 iterations += 1
                 Self.log.info("Tool call iteration \(iterations): \(response.toolCalls.count) calls")
@@ -219,8 +220,6 @@ class AIService {
                 // Execute tool calls
                 var toolResults: [AIToolResult] = []
                 for toolCall in response.toolCalls {
-                    currentToolName = availableTools.mcpToolsByFunctionName[toolCall.name]?.qualifiedName
-                        ?? toolCall.name
                     let result = await executeToolCall(
                         toolCall,
                         mcpToolsByFunctionName: availableTools.mcpToolsByFunctionName
@@ -255,8 +254,6 @@ class AIService {
                     }
                 )
             }
-            isExecutingTools = false
-            currentToolName = nil
 
             // Create assistant message
             var assistantMessage = ChatMessage(
@@ -269,8 +266,6 @@ class AIService {
             messages.append(assistantMessage)
 
         } catch {
-            isExecutingTools = false
-            currentToolName = nil
             let errorMessage = ChatMessage(
                 role: .assistant,
                 content: "Sorry, I encountered an error: \(error.localizedDescription)",
@@ -332,6 +327,11 @@ class AIService {
         if browserToolExecutor?.windowState?.isIncognito == true {
             return AIToolResult(toolCallId: toolCall.id, toolName: toolCall.name, content: "Tools are not available in a private window.", isError: true)
         }
+
+        // Scope progress to this call, including on-device tools. The next provider
+        // response can take much longer than the actual tool.
+        currentToolName = mcpToolsByFunctionName[toolCall.name]?.qualifiedName ?? toolCall.name
+        defer { currentToolName = nil }
 
         // Check if it's a browser tool
         if let browserToolExecutor = browserToolExecutor,
@@ -425,12 +425,6 @@ class AIService {
         mcpToolsByFunctionName: [String: MCPTool]
     ) async -> String {
         let arguments = (try? JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8))) as? [String: Any] ?? [:]
-        currentToolName = name
-        isExecutingTools = true
-        defer {
-            currentToolName = nil
-            isExecutingTools = false
-        }
         // A target the person did not name may come from the page, so it always asks
         var approved = false
         if !AppleIntelligenceProvider.personNamed(name, arguments: arguments, in: request),
@@ -454,6 +448,8 @@ class AIService {
 
     /// Shows an NSAlert asking the user to approve a mutating browser tool or MCP tool call.
     private func requestToolApproval(toolName: String, args: [String: Any], mcpServerId: String? = nil, offerAllowAll: Bool = true) async -> ToolApprovalResult {
+        awaitingToolApproval = true
+        defer { awaitingToolApproval = false }
         let alert = NSAlert()
         alert.messageText = "AI Tool Request"
         if let mcpServerId {

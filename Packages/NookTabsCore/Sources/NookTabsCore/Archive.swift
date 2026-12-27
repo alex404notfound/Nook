@@ -64,6 +64,17 @@ public struct Archive: Codable, Equatable, Sendable {
         trim(now: entry.archivedAt)
     }
 
+    #if os(macOS)
+    /// A group of unique trail roots closed together, in the same order as individual closes.
+    public mutating func addTrails(_ added: [ArchiveEntry]) {
+        guard let last = added.last else { return }
+        let ids = Set(added.map(\.id))
+        entries.removeAll { ids.contains($0.id) }
+        entries.append(contentsOf: added)
+        trim(now: last.archivedAt)
+    }
+    #endif
+
     /// Adds entries from elsewhere, keeping the list oldest first, then trims.
     public mutating func merge(_ added: [ArchiveEntry], now: Date) {
         entries = (entries + added).sorted { $0.archivedAt < $1.archivedAt }

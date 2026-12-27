@@ -31,6 +31,7 @@ public class SearchManager {
     private var historyRows: [SearchSuggestion] = []
     private var webRows: [SearchSuggestion] = []
     private var textRows: [SearchSuggestion] = []
+    private static let rowLimit = 5
     private var searchGeneration = UUID()
     private weak var tabs: TabsController?
     private weak var window: BrowserWindowState?
@@ -127,7 +128,7 @@ public class SearchManager {
             self.autofillHost = host
         }
 
-        let tabs = Array(searchTabs(for: query).prefix(3))
+        let tabs = searchTabs(for: query)
         // Paint what is already known for this keystroke, carrying each leg's last rows. The
         // palette puts its own row for the typed text above these.
         compose(tabs: tabs)
@@ -138,17 +139,22 @@ public class SearchManager {
         historyTask = Task { [weak self] in
             guard let self else { return }
             // Two spare rows, for when the first three turn out to be open tabs.
-            let history = Array(await self.searchHistory(for: query).prefix(5))
+            let history = await self.searchHistory(for: query)
             guard !Task.isCancelled, self.searchGeneration == generation,
                   self.window?.spaceID == space else { return }
             self.historyRows = history
-            self.compose(tabs: tabs)
+            // Carried rows from the previous query must never suppress work for this one.
+            if self.compose(tabs: tabs).historyFull {
+                self.textRows = []
+                self.stopWebSuggestions()
+                return
+            }
             // Page text second, so title and URL matches paint without waiting on it.
             let text = await self.searchPageText(for: query)
             guard !Task.isCancelled, self.searchGeneration == generation,
                   self.window?.spaceID == space else { return }
             self.textRows = text
-            self.compose(tabs: tabs)
+            if self.compose(tabs: tabs).localFull { self.stopWebSuggestions() }
         }
 
         // Inline address editing may request local history only. In particular, a
@@ -167,8 +173,15 @@ public class SearchManager {
         }
     }
 
-    /// Rebuilds the visible list from the query's local rows plus whatever each leg last returned.
-    @MainActor private func compose(tabs: [SearchSuggestion]) {
+    private func stopWebSuggestions() {
+        searchTask?.cancel()
+        isLoading = false
+        webRows = []
+    }
+
+    /// Count only rows that survive URL deduplication when deciding whether later sources can fit.
+    @discardableResult
+    private func compose(tabs: [SearchSuggestion]) -> (historyFull: Bool, localFull: Bool) {
         // A page that is already an open tab shows once, as the tab.
         let open = Set(tabs.compactMap { row -> String? in
             if case .tab(let match) = row.type { return Self.pageKey(match.url) }
@@ -178,6 +191,11 @@ public class SearchManager {
             if case .history(let entry) = row.type { return !open.contains(Self.pageKey(entry.url)) }
             return true
         }.prefix(3))
+        let primary = tabs + history
+        if primary.count >= Self.rowLimit {
+            updateSuggestionsIfNeeded(Array(primary.prefix(Self.rowLimit)))
+            return (true, true)
+        }
         // Page text matches come after, minus any page already shown above.
         let shown = open.union(history.compactMap { row -> String? in
             if case .history(let entry) = row.type { return Self.pageKey(entry.url) }
@@ -187,7 +205,9 @@ public class SearchManager {
             if case .history(let entry) = row.type { return !shown.contains(Self.pageKey(entry.url)) }
             return false
         }
-        updateSuggestionsIfNeeded(Array((tabs + history + Array(text.prefix(3)) + webRows).prefix(5)))
+        let local = primary + text.prefix(3)
+        updateSuggestionsIfNeeded(Array((local + webRows).prefix(Self.rowLimit)))
+        return (false, local.count >= Self.rowLimit)
     }
 
     /// History rows found by words in the page's text, when that setting is on.
@@ -231,94 +251,50 @@ public class SearchManager {
     @MainActor private func searchTabs(for query: String, limit: Int = 3) -> [SearchSuggestion] {
         guard let tabs, let window, let spaceID = window.spaceID else { return [] }
         let words = Self.words(of: query)
-        // This space's tabs first, then the other spaces'. The page being looked at is not a
-        // tab to switch to.
-        let spaces = [spaceID] + tabs.spaces(visibleIn: window).map(\.id).filter { $0 != spaceID }
-        // The agent's tabs are not the person's to switch to.
-        let items = spaces.filter { $0 != tabs.agentSpaceID }.flatMap { tabs.items(inSpace: $0) }
-            .filter { $0.id != window.selectedItemID }
-        let here = Set(tabs.items(inSpace: spaceID).map(\.id))
-        let matches: [TabMatch] = items.compactMap { item in
+        // Scan this window's tree just once. The previous space-by-space scan was also
+        // the tie breaker, so keep that order even when the tree interleaves spaces.
+        let source = tabs.tree(tabs.owner(of: window))
+        let spaces = [spaceID] + source.orderedSpaces.map(\.id).filter { $0 != spaceID }
+        let order = Dictionary(uniqueKeysWithValues: spaces.enumerated().map { ($1, $0) })
+        let agent = tabs.agentSpaceID
+        let selected = window.selectedItemID
+        var search = TabSearch(words: words, limit: limit,
+                               recent: words.isEmpty ? tabs.recentItems(in: window) : [],
+                               lastActive: words.isEmpty ? tabs.device.lastActive ?? [:] : [:])
+        for item in source.items.values where item.deletedAt == nil && !item.isFolder && item.id != selected {
+            guard let space = source.spaceID(of: item.id), space != agent, let position = order[space] else { continue }
             let session = tabs.session(for: item.id)
-            guard let url = session?.url ?? tabs.device.openPages[item.id]?.url ?? item.url else { return nil }
+            guard let url = session?.url ?? tabs.device.openPages[item.id]?.url ?? item.url else { continue }
             let title = item.customTitle.flatMap { $0.isEmpty ? nil : $0 } ?? session?.title ?? item.displayTitle
-            let haystack = title.lowercased() + " " + url.absoluteString.lowercased()
-            guard words.allSatisfy(haystack.contains) else { return nil }
-            let favicon = session?.favicon
-                ?? FaviconCache.key(for: url).flatMap { FaviconCache.shared.swiftUIImage(for: $0) }
+            search.consider(id: item.id, title: title, url: url, spaceOrder: position)
+        }
+        return search.matches.map { row in
+            let favicon = tabs.session(for: row.id)?.favicon
+                ?? FaviconCache.key(for: row.url).flatMap { FaviconCache.shared.swiftUIImage(for: $0) }
                 ?? SwiftUI.Image(systemName: "globe")
-            return TabMatch(itemID: item.id, title: title, url: url, favicon: favicon)
+            let match = TabMatch(itemID: row.id, title: row.title, url: row.url, favicon: favicon)
+            return SearchSuggestion(text: row.title, type: .tab(match))
         }
-        // Nothing typed: most recently used first, like Cmd-Tab, so the top row is the tab you
-        // were on before this one. This window's own recent list decides first (it also covers
-        // private windows, which are not stamped), then the device's last-active times; tabs
-        // never selected keep sidebar order at the end.
-        guard !words.isEmpty else {
-            let recent = Dictionary(tabs.recentItems(in: window).enumerated().map { ($1, $0) }, uniquingKeysWith: min)
-            let stamps = tabs.device.lastActive ?? [:]
-            let ranked = matches.enumerated().sorted { lhs, rhs in
-                let l = lhs.element.itemID, r = rhs.element.itemID
-                switch (recent[l], recent[r]) {
-                case let (li?, ri?): return li < ri
-                case (.some, nil): return true
-                case (nil, .some): return false
-                case (nil, nil): break
-                }
-                let ld = stamps[l] ?? .distantPast, rd = stamps[r] ?? .distantPast
-                if ld != rd { return ld > rd }
-                return lhs.offset < rhs.offset
-            }
-            return ranked.prefix(limit).map { SearchSuggestion(text: $0.element.title, type: .tab($0.element)) }
-        }
-        // Title matches first, then shorter titles.
-        let sorted = matches.sorted { lhs, rhs in
-            let lhsTitle = words.allSatisfy(lhs.title.lowercased().contains)
-            let rhsTitle = words.allSatisfy(rhs.title.lowercased().contains)
-            if lhsTitle != rhsTitle { return lhsTitle }
-            let lhsHere = here.contains(lhs.itemID), rhsHere = here.contains(rhs.itemID)
-            if lhsHere != rhsHere { return lhsHere }
-            return lhs.title.count < rhs.title.count
-        }
-        return sorted.prefix(limit).map { SearchSuggestion(text: $0.title, type: .tab($0)) }
     }
 
     @MainActor private func searchHistory(for query: String) async -> [SearchSuggestion] {
-        guard let historyManager = historyManager else { return [] }
-        
+        guard let historyManager else { return [] }
         let words = Self.words(of: query)
         // Enough matches that the sort below, not recency alone, picks the rows shown.
-        let historyEntries = await historyManager.searchHistory(query: query, offset: 0, limit: 100)
-        
-        let matchingHistory = historyEntries.entries.map {
-            SearchSuggestion(text: $0.displayTitle, type: .history($0))
+        let history = await historyManager.searchHistory(query: query, offset: 0, limit: 100)
+        guard !Task.isCancelled else { return [] }
+        let ranked = history.entries.map { entry in
+            (entry: entry, titleMatch: words.allSatisfy(entry.title.lowercased().contains))
+        }.sorted { lhs, rhs in
+            if lhs.titleMatch != rhs.titleMatch { return lhs.titleMatch }
+            if lhs.entry.visitCount != rhs.entry.visitCount { return lhs.entry.visitCount > rhs.entry.visitCount }
+            return lhs.entry.lastVisited > rhs.entry.lastVisited
         }
-
-        // Sort by relevance (title matches first, then URL matches, then by visit count and recency)
-        let sortedHistory = matchingHistory.sorted { (lhs: SearchSuggestion, rhs: SearchSuggestion) -> Bool in
-            if case .history(let lhsHistory) = lhs.type, case .history(let rhsHistory) = rhs.type {
-                let lhsTitleMatch = words.allSatisfy(lhsHistory.title.lowercased().contains)
-                let rhsTitleMatch = words.allSatisfy(rhsHistory.title.lowercased().contains)
-                
-                // First prioritize title matches
-                if lhsTitleMatch && !rhsTitleMatch {
-                    return true
-                } else if !lhsTitleMatch && rhsTitleMatch {
-                    return false
-                } else {
-                    // Then prioritize by visit count and recency
-                    if lhsHistory.visitCount != rhsHistory.visitCount {
-                        return lhsHistory.visitCount > rhsHistory.visitCount
-                    } else {
-                        return lhsHistory.lastVisited > rhsHistory.lastVisited
-                    }
-                }
-            }
-            return false
+        return ranked.prefix(Self.rowLimit).map {
+            SearchSuggestion(text: $0.entry.displayTitle, type: .history($0.entry))
         }
-        
-        return sortedHistory
     }
-    
+
     private func fetchWebSuggestions(for query: String) async -> [SearchSuggestion] {
         // Every keystroke goes to the endpoint, so a private window sends none, and Google
         // only hears from people who chose Google. Unknown window or settings: send nothing.

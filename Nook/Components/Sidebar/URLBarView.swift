@@ -219,9 +219,9 @@ struct URLBarView: View {
                 if !isEditing, !windowState.isIncognito, isHovering || showSiteSettings || confirmClearSiteData, let session {
                     SiteSettingsButton(session: session, isPresented: $showSiteSettings, confirmClear: $confirmClearSiteData)
                         .onChange(of: showSiteSettings || confirmClearSiteData) { _, open in
-                            hoverManager.setSiteSettingsOpen(open, in: windowState.id)
+                            if splitItemID == nil { hoverManager.setSiteSettingsOpen(open) }
                         }
-                        .onDisappear { hoverManager.setSiteSettingsOpen(false, in: windowState.id) }
+                        .onDisappear { if splitItemID == nil { hoverManager.setSiteSettingsOpen(false) } }
                 }
 
                 // Copy link button (show on hover when tab is selected)
@@ -444,13 +444,13 @@ struct URLBarView: View {
         isEditing = true
         windowState.isAddressEditing = true
         windowState.isSidebarResizeHovered = false
-        hoverManager.setAddressEditing(true, in: windowState.id)
+        if splitItemID == nil { hoverManager.setAddressEditing(true) }
     }
 
     private func cancelEditing() {
         guard isEditing else { return }
         windowState.isAddressEditing = false
-        hoverManager.setAddressEditing(false, in: windowState.id)
+        if splitItemID == nil { hoverManager.setAddressEditing(false) }
         isEditing = false
         addressFocused = false
         searchManager.clearSuggestions()

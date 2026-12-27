@@ -86,6 +86,10 @@ public class WindowRegistry {
 
     /// Set the active (focused) window
     public func setActive(_ window: BrowserWindowState) {
+        #if os(macOS)
+        // A queued key-window notification can arrive after the window closed.
+        guard _windows[window.id] === window else { return }
+        #endif
         activationOrder.removeAll { $0 == window.id }
         activationOrder.append(window.id)
         activeWindowId = window.id

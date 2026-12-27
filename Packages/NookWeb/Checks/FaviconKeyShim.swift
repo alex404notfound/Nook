@@ -12,6 +12,8 @@ import SwiftUI
 public typealias PlatformImage = NSImage
 extension Image { public init(platformImage: PlatformImage) { self.init(nsImage: platformImage) } }
 extension NSImage {
-    func pngData() -> Data? { nil }
-    convenience init?(data: Data, _ x: Int = 0) { self.init(data: data) }
+    func pngData() -> Data? {
+        guard let tiff = tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff) else { return nil }
+        return bitmap.representation(using: .png, properties: [:])
+    }
 }

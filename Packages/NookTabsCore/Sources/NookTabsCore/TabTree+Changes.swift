@@ -118,6 +118,26 @@ extension TabTree {
         return (change, ClosedEntry(items: closedItems, section: section, closedAt: now))
     }
 
+    #if os(macOS)
+    /// Clear and automatic archiving both remove entire, disjoint trails. Prepare their IDs before
+    /// choosing a replacement selection, then apply the removal once. Only device tabs qualify.
+    public func planClosingTrails(_ roots: [UUID], guarded: Set<UUID>, now: Date = Date())
+        -> (removal: Change, entries: [ClosedEntry]) {
+        var removal = Change()
+        var entries: [ClosedEntry] = []
+        let groups = childrenByParent()
+        for id in roots {
+            guard removal.items[id] == nil, let root = item(id), !root.isFolder, case .tabs = root.parent else { continue }
+            let ids = subtree(of: id, groups: groups)
+            var entry = ClosedEntry(items: ids.compactMap(item), section: root.parent, closedAt: now)
+            if !guarded.isEmpty { entry.carry(guarded) }
+            entries.append(entry)
+            for itemID in ids { removal.items[itemID] = .some(nil) }
+        }
+        return (removal, entries)
+    }
+    #endif
+
     /// Puts closed records back with their original ids. The root returns to its original parent
     /// when that still accepts it, else the root of its original section, else `fallback`.
     public mutating func reopen(_ entry: ClosedEntry, fallback: Parent, now: Date = Date()) throws -> Change {

@@ -51,8 +51,14 @@ public struct ItemFavicon: View {
             // the row, and the cached icon must be loaded then.
             .task(id: "\(item.url.flatMap(FaviconCache.key) ?? "")|\(session == nil)") {
                 session?.ensureFaviconLoaded()
+                #if os(macOS)
+                // A live session resolves its own icon, including private profile isolation.
+                // Only rows without a session need an independent cache lookup.
+                guard session == nil else { return }
+                cached = nil
+                #endif
                 guard let host = item.url.flatMap(FaviconCache.key),
-                      let image = await FaviconCache.shared.cachedImage(for: host) else { return }
+                      let image = await FaviconCache.shared.cachedImage(for: host), !Task.isCancelled else { return }
                 cached = Image(platformImage: image)
             }
     }

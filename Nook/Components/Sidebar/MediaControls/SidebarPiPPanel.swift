@@ -421,7 +421,7 @@ final class SidebarPiPController: PictureInPictureHolder {
     // MARK: - Page script
 
     /// Picks the video a person is watching: in system PiP, then playing, audible, largest.
-    /// Shared with `PiPManager`, which runs it in the page's world.
+    /// Shared with `PiPManager`, which runs it in the PiP state listener's isolated world.
     static let pickerScript = """
     const nookPlaying = v => !v.paused && !v.ended && v.readyState >= 2;
     // Feed autoplay, shorts and reels: nobody chose to watch these.

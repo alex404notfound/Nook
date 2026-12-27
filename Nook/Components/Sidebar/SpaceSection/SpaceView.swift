@@ -6,7 +6,7 @@
 //  Created by Maciek Bagiński on 04/08/2025.
 //
 //  A space's sidebar outline: pinned section rows, the separator and new-tab button, then
-//  tabs section rows. Rows come flattened from `TabsController.rows(space:)`; each section is
+//  tabs section rows. Rows come flattened from `TabsController.sidebarRows(space:keeping:)`; each section is
 //  one drop zone whose rows all share `Tab.stride` height (including vertical card insets), which the
 //  drop position math in `NookDragSessionManager` relies on.
 //
@@ -31,6 +31,7 @@ struct SpaceView: View {
     @State private var isNewTabHovering = false
     @State private var isUserScrolling = false
     @State private var showsScrollIndicator = false
+    @State private var hasPresentedTabList = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(spaceID: UUID, isActive: Bool, isSidebarHovered: Binding<Bool>) {
@@ -53,27 +54,27 @@ struct SpaceView: View {
         max(outerWidth - NookDesign.Spacing.sidebarInset * 2, 0)
     }
 
+    private var tabsToKeep: [UUID] {
+        [windowState.selectedItemID, windowState.split?.leftItemID, windowState.split?.rightItemID].compactMap { $0 }
+    }
+
     var body: some View {
-        let rows = tabs.rows(space: spaceID)
+        let rows = tabs.sidebarRows(space: spaceID, keeping: tabsToKeep)
         let selected = windowState.spaceID == spaceID ? windowState.selectedItemID : nil
-        let pinned = tabs.isPinnedCollapsed(space: spaceID) ? [] : rows.filter { $0.section == .pinned }
-        let regular = rows.filter { $0.section == .tabs }
-        let regularIDs = regular.filter { !$0.item.isFolder }.map(\.id)
-        let visible = Set(regularIDs)
-        // Open bookmarks and tabs inside a collapsed branch still get a row in the tabs list.
-        let extra = tabs.openTabs(inSpace: spaceID).filter { !visible.contains($0.id) }
-        let tabIDs = extra.map(\.id) + regularIDs
-        let split = splitPair(in: tabIDs)
+        let group = windowState.spaceID == spaceID ? Set(rows.selectedItems(in: windowState.multiSelection.ids)) : []
+        let split = splitPair(in: rows.tabIDs)
         let selectedRowID = selected.flatMap { selected -> OutlineRowID? in
             let id = split.flatMap { $0.contains(selected) ? $0.anchorID : nil } ?? selected
-            if visible.contains(id) { return .openTab(id) }
-            return tabIDs.contains(id) ? .extraTab(id) : nil
+            if rows.extra.contains(where: { $0.id == id }) { return .extraTab(id) }
+            return rows.tabIDs.contains(id) ? .openTab(id) : nil
         }
 
         ScrollViewReader { scroll in
-            tabList(pinned: pinned, regular: regular, extra: extra, tabIDs: tabIDs, split: split)
+            tabList(rows, group: group, split: split)
                 .task(id: selectedRowID) {
-                    guard let selectedRowID else { return }
+                    let shouldReveal = hasPresentedTabList || windowState.isSidebarVisible
+                    hasPresentedTabList = true
+                    guard shouldReveal, let selectedRowID else { return }
                     // Let the tab list lay out a newly inserted row before asking to reveal it.
                     await Task.yield()
                     if !Task.isCancelled { scroll.scrollTo(selectedRowID) }
@@ -87,21 +88,20 @@ struct SpaceView: View {
         case extraTab(UUID)
     }
 
-    private func tabList(pinned: [Row], regular: [Row], extra: [Item], tabIDs: [UUID], split: SplitPair?) -> some View {
-        ScrollView(.vertical) {
+    private func tabList(_ rows: SidebarRows, group: Set<UUID>, split: SplitPair?) -> some View {
+        let pinned = tabs.isPinnedCollapsed(space: spaceID) ? [] : rows.pinned
+        return ScrollView(.vertical) {
             VStack(spacing: NookDesign.Spacing.sectionGap) {
                 // An empty pinned section shows a drop slot only while a drag is on.
                 if !pinned.isEmpty {
-                    sectionList(.pinned(spaceID: spaceID), rows: pinned, split: nil, showsTail: false)
+                    sectionList(.pinned(spaceID: spaceID), rows: pinned, split: nil, showsTail: false, group: group)
                         .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .top)))
                 }
 
                 VStack(spacing: NookDesign.Spacing.sectionGap) {
-                    separatorAndNewTab(regular: regular)
-                    VStack(spacing: 0) {
-                        extraOpenTabs(extra, tabIDs: tabIDs, split: split)
-                        sectionList(.tabs(spaceID: spaceID), rows: regular, split: split, showsTail: true, rangeTabIDs: tabIDs)
-                    }
+                    separatorAndNewTab(rows)
+                    sectionList(.tabs(spaceID: spaceID), rows: rows.regular, split: split, showsTail: true,
+                                group: group, extra: rows.extra, rangeTabIDs: rows.tabIDs)
                 }
             }
             .animation(reduceMotion || dragSession.isDragging ? nil : NookDesign.Motion.tabClose, value: pinned.isEmpty)
@@ -135,9 +135,11 @@ struct SpaceView: View {
 
     // MARK: - Sections
 
-    private func sectionList(_ section: Parent, rows allRows: [Row], split: SplitPair?, showsTail: Bool, rangeTabIDs: [UUID]? = nil) -> some View {
+    private func sectionList(_ section: Parent, rows allRows: [Row], split: SplitPair?, showsTail: Bool,
+                             group: Set<UUID> = [], extra allExtra: [Item] = [], rangeTabIDs: [UUID]? = nil) -> some View {
         // The pair is one row at its anchor; the other half's own row is hidden.
         let rows = split.map { split in allRows.filter { !split.contains($0.id) || $0.id == split.anchorID } } ?? allRows
+        let extra = split.map { split in allExtra.filter { !split.contains($0.id) || $0.id == split.anchorID } } ?? allExtra
         let zone = DropZoneID.section(section)
         let position = dragSession.dropPosition?.zone == zone ? dragSession.dropPosition : nil
         let isSource = dragSession.isDragging && dragSession.sourceZone == zone
@@ -166,7 +168,8 @@ struct SpaceView: View {
             VStack(spacing: 0) {
                 let content = Group {
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-                        rowView(row, zone: zone, split: split, isDropTarget: position == DropPosition(zone: zone, index: index, placement: .into), rangeTabIDs: rangeTabIDs)
+                        rowView(row, zone: zone, split: split, isDropTarget: position == DropPosition(zone: zone, index: index, placement: .into),
+                                rangeTabIDs: rangeTabIDs, group: group)
                             .padding(.leading, CGFloat(row.depth) * NookDesign.Spacing.folderIndent)
                             .transition(.asymmetric(
                                 insertion: .identity,
@@ -181,6 +184,10 @@ struct SpaceView: View {
                             .animation(reduceMotion ? nil : NookDesign.Motion.tabReorder, value: dragSession.isFinishingDrag)
                             .id(row.section == .pinned ? OutlineRowID.pinned(row.id) : OutlineRowID.openTab(row.id))
                     }
+                    if dragSession.isFinishingDrag, !isSource, isDestination, preview.gapIndex != nil, !rows.isEmpty {
+                        Color.clear.frame(height: NookDesign.Tab.stride)
+                    }
+                    extraOpenTabs(extra, tabIDs: rangeTabIDs ?? [], split: split, group: group)
                 }
                 if dragSession.isDragging {
                     VStack(spacing: 0) { content }
@@ -188,10 +195,7 @@ struct SpaceView: View {
                     LazyVStack(spacing: 0) { content }
                         // Keep row identities stable so remaining tabs slide into the gap.
                         // Apply the same layout animation to temporary and pinned rows.
-                        .animation(reduceMotion ? nil : NookDesign.Motion.tabClose, value: rows.map(\.id))
-                }
-                if dragSession.isFinishingDrag, !isSource, isDestination, preview.gapIndex != nil, !rows.isEmpty {
-                    Color.clear.frame(height: NookDesign.Tab.stride)
+                        .animation(reduceMotion ? nil : NookDesign.Motion.tabClose, value: rows.map(\.id) + extra.map(\.id))
                 }
 
                 if allRows.isEmpty, !showsTail {
@@ -227,23 +231,20 @@ struct SpaceView: View {
         }
     }
 
-    private func extraOpenTabs(_ items: [Item], tabIDs: [UUID], split: SplitPair?) -> some View {
+    private func extraOpenTabs(_ items: [Item], tabIDs: [UUID], split: SplitPair?, group: Set<UUID>) -> some View {
         let zone = DropZoneID.openTabs(spaceID: spaceID)
-        let visible = items.filter { split?.contains($0.id) != true || $0.id == split?.anchorID }
-        return LazyVStack(spacing: 0) {
-            ForEach(visible) { item in
-                if let split, item.id == split.anchorID {
-                    SplitTabRow(left: split.left, right: split.right, zoneID: zone)
-                        .id(OutlineRowID.extraTab(item.id))
-                } else {
-                    draggable(item, in: zone) {
-                        SpaceTab(item: item, closesPage: true, rangeTabIDs: tabIDs)
-                    }
+        return ForEach(items) { item in
+            if let split, item.id == split.anchorID {
+                SplitTabRow(left: split.left, right: split.right, zoneID: zone)
                     .id(OutlineRowID.extraTab(item.id))
+            } else {
+                draggable(item, in: zone, group: group) {
+                    SpaceTab(item: item, closesPage: true, rangeTabIDs: tabIDs, multiSelected: group.contains(item.id))
                 }
+                .opacity(dragSession.draggedItem?.tabId == item.id ? 0.3 : 1)
+                .id(OutlineRowID.extraTab(item.id))
             }
         }
-        .animation(reduceMotion ? nil : NookDesign.Motion.tabClose, value: visible.map(\.id))
     }
 
     private func emptySectionSlot(isActive: Bool) -> some View {
@@ -275,23 +276,25 @@ struct SpaceView: View {
     }
 
     @ViewBuilder
-    private func rowView(_ row: Row, zone: DropZoneID, split: SplitPair?, isDropTarget: Bool, rangeTabIDs: [UUID]?) -> some View {
+    private func rowView(_ row: Row, zone: DropZoneID, split: SplitPair?, isDropTarget: Bool,
+                         rangeTabIDs: [UUID]?, group: Set<UUID>) -> some View {
         if let split, row.id == split.anchorID {
             SplitTabRow(left: split.left, right: split.right, zoneID: zone)
         } else {
-            draggable(row.item, in: zone) {
+            draggable(row.item, in: zone, group: group) {
                 if row.item.isFolder {
                     TabFolderView(item: row.item, spaceID: spaceID, isDropTarget: isDropTarget)
                 } else {
-                    SpaceTab(item: row.item, hasChildren: row.hasChildren, rangeTabIDs: rangeTabIDs)
+                    SpaceTab(item: row.item, hasChildren: row.hasChildren, rangeTabIDs: rangeTabIDs,
+                             highlightsSelection: row.section == .tabs, multiSelected: group.contains(row.id))
                 }
             }
         }
     }
 
-    private func draggable<Content: View>(_ item: Item, in zone: DropZoneID, @ViewBuilder content: @escaping () -> Content) -> some View {
+    private func draggable<Content: View>(_ item: Item, in zone: DropZoneID, group: Set<UUID>,
+                                          @ViewBuilder content: @escaping () -> Content) -> some View {
         let session = tabs.session(for: item.id)
-        let group = windowState.multiSelection.contains(item.id) ? tabs.selectedItems(in: windowState) : []
         return NookDragSourceView(
             item: NookDragItem(tabId: item.id, title: tabs.title(for: item), urlString: tabs.currentURL(for: item)?.absoluteString ?? "",
                                count: group.contains(item.id) ? group.count : nil),
@@ -324,27 +327,24 @@ struct SpaceView: View {
 
     // MARK: - Separator and New Tab
 
-    private func separatorAndNewTab(regular: [Row]) -> some View {
-        let looseTabs = regular.filter { $0.depth == 0 && !$0.item.isFolder }.map(\.item.id)
-        let kept = [windowState.selectedItemID, windowState.split?.leftItemID, windowState.split?.rightItemID].compactMap { $0 }
-        let clearable = tabs.tabsToClear(in: spaceID, keeping: kept)
-        return VStack(spacing: NookDesign.Spacing.xs) {
+    private func separatorAndNewTab(_ rows: SidebarRows) -> some View {
+        VStack(spacing: NookDesign.Spacing.xs) {
             SpaceSeparator(
                 isHovering: $isSidebarHovered,
                 // Clear keeps the window's current tabs; a tab goes with its whole trail.
-                onClear: { clearable.forEach(tabs.remove) },
+                onClear: { tabs.clearTabs(in: spaceID, keeping: tabsToKeep) },
                 onOrganize: nookSettings.tabOrganizerEnabled && tabOrganizerManager.isAvailable ? {
                     Task {
                         await tabOrganizerManager.organizeTabs(in: spaceID, using: tabs)
                     }
                 } : nil,
                 isOrganizing: tabOrganizerManager.isOrganizing,
-                tabCount: looseTabs.count,
-                clearCount: clearable.count
+                tabCount: rows.looseTabCount,
+                clearCount: rows.clearCount
             )
             .padding(.horizontal, NookDesign.Spacing.md)
 
-            if tabs.rows(space: spaceID).allSatisfy({ $0.section != .pinned }), dragSession.isDragging {
+            if rows.pinned.isEmpty, dragSession.isDragging {
                 // Reuse the New Tab slot, so revealing an empty pin target cannot push the
                 // whole list down beneath the pointer at the start of a drag.
                 sectionList(.pinned(spaceID: spaceID), rows: [], split: nil, showsTail: false)

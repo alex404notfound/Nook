@@ -57,6 +57,7 @@ struct CommandPaletteView: View {
 
     @FocusState private var isSearchFocused: Bool
     @State private var text: String = ""
+    @State private var textSelection: TextSelection?
     @State private var selectedSuggestionIndex: Int = -1
     @State private var hoveredSuggestionIndex: Int? = nil
     @State private var userTypedText: String = ""
@@ -82,7 +83,7 @@ struct CommandPaletteView: View {
     /// than submitting, and the arrow keys pick candidates rather than moving through
     /// suggestions. Handlers return `.ignored` while this is true so the IME gets them.
     private var isComposing: Bool {
-        (NSApp.keyWindow?.firstResponder as? NSTextInputClient)?.hasMarkedText() ?? false
+        (windowState.window?.firstResponder as? NSTextInputClient)?.hasMarkedText() ?? false
     }
 
     /// A leading tab, then the row for what was typed, then the rest. Index -1 is the top row,
@@ -226,7 +227,8 @@ struct CommandPaletteView: View {
                                         activeSiteSearch != nil
                                             ? "Search \(activeSiteSearch!.name)..."
                                             : "Search or enter URL...",
-                                        text: $text
+                                        text: $text,
+                                        selection: $textSelection
                                     )
                                     .textFieldStyle(.plain)
                                     .font(NookDesign.Font.heading)
@@ -396,7 +398,7 @@ struct CommandPaletteView: View {
         }
         .allowsHitTesting(isVisible)
         .opacity(isVisible ? 1.0 : 0.0)
-        .onChange(of: commandPalette.isVisible) { _, newVisible in
+        .onChange(of: commandPalette.isVisible, initial: true) { _, newVisible in
             if newVisible {
                 lookupAvailable = browserManager.lookupManager.isAvailable(in: windowState)
                 searchManager.setTabs(browserManager.tabs, window: windowState)
@@ -410,21 +412,11 @@ struct CommandPaletteView: View {
                 if commandPalette.prefilledText.isEmpty {
                     searchManager.showOpenTabs()
                 }
-
-                DispatchQueue.main.async {
-                    isSearchFocused = true
-                    DispatchQueue.main.async {
-                        NSApplication.shared.sendAction(
-                            #selector(NSText.selectAll(_:)),
-                            to: nil,
-                            from: nil
-                        )
-                    }
-                }
             } else {
                 isSearchFocused = false
                 searchManager.clearSuggestions()
                 text = ""
+                textSelection = nil
                 userTypedText = ""
                 activeSiteSearch = nil
                 selectedSuggestionIndex = -1
@@ -449,11 +441,24 @@ struct CommandPaletteView: View {
             if isVisible {
                 text = newValue
                 userTypedText = newValue
+            }
+        }
+        .onChange(of: commandPalette.openRequest, initial: true) { _, request in
+            guard isVisible else { return }
+            DispatchQueue.main.async {
+                guard canFocusSearch(for: request) else { return }
+                isSearchFocused = true
+                // Let SwiftUI focus the field before setting its selection.
                 DispatchQueue.main.async {
-                    isSearchFocused = true
+                    guard canFocusSearch(for: request), isSearchFocused, !isComposing else { return }
+                    textSelection = TextSelection(range: text.startIndex..<text.endIndex)
                 }
             }
         }
+    }
+
+    private func canFocusSearch(for request: Int) -> Bool {
+        commandPalette.isVisible && commandPalette.openRequest == request && windowState.window?.isKeyWindow == true
     }
 
     // MARK: - Suggestions List Subview
@@ -644,7 +649,7 @@ struct CommandPaletteView: View {
     }
 
     private var caretIsAtEnd: Bool {
-        guard let editor = NSApp.keyWindow?.firstResponder as? NSTextView else { return true }
+        guard let editor = windowState.window?.firstResponder as? NSTextView else { return true }
         return editor.selectedRange().location >= (editor.string as NSString).length
     }
 

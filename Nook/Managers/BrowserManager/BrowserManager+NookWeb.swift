@@ -17,7 +17,7 @@ import NookWeb
 
 extension BrowserManager: WebViewProvider {
     func makeWebView(configuration: WKWebViewConfiguration) -> WKWebView {
-        FocusableWKWebView(frame: .zero, configuration: configuration)
+        FocusableWKWebView(frame: FocusableWKWebView.initialPageFrame, configuration: configuration)
     }
 
     func webView(for itemID: UUID, in windowID: UUID) -> WKWebView? {
@@ -93,10 +93,6 @@ extension BrowserManager: PageSessionDelegate {
 
     func configureShortcutDetection(in webView: WKWebView) {
         keyboardShortcutManager?.websiteShortcutDetector.configure(webView: webView)
-    }
-
-    func shortcutDetectorDidNavigate(to url: URL) {
-        keyboardShortcutManager?.websiteShortcutDetector.updateCurrentURL(url)
     }
 
     func updateDetectedShortcuts(for url: String, shortcuts: Set<String>) {

@@ -34,6 +34,19 @@ struct HistoryTextIndexCheck {
         do { let r = await index.search("kett", limit: 5); precondition(r.first?.snippet.contains("Kettle") == true) }
         do { let r = await index.search("thermostat", limit: 1); precondition(r.count == 1) }
 
+        for query in ["thermo", "eigh therm", "cafe creme", "kett", "thermo\"", "*"] {
+            for limit in [0, 1, 5] {
+                let urls = await index.searchURLs(query, limit: limit)
+                let full = await index.search(query, limit: limit)
+                precondition(urls == full.map(\.url))
+            }
+        }
+        let cancelled = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await index.searchURLs("thermo", limit: 5)
+        }.value
+        precondition(cancelled.isEmpty)
+
         // FTS syntax in the query is literal text, never an error.
         for hostile in ["foo\" OR", "\"", "* NEAR(", "AND OR NOT", "a:b", "(-^)", "thermo\""] {
             _ = await index.search(hostile, limit: 5)

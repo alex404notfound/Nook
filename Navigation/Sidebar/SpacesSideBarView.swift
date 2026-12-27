@@ -34,6 +34,7 @@ struct SpacesSideBarView: View {
     @State private var showDownloadsMenu = false
     @State private var animateDownloadsMenu: Bool = false
     @State private var showThemeEditor = false
+    @State private var titlePlacement = SidebarTitlePlacement.estimated
 
     var body: some View {
         sidebarContent
@@ -94,6 +95,7 @@ struct SpacesSideBarView: View {
             // History buttons: share the traffic-light row on the left, their own row on the right.
             if nookSettings.sidebarPosition != .left {
                 titleRow
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, NookDesign.Spacing.sidebarInset)
             }
 
@@ -167,9 +169,17 @@ struct SpacesSideBarView: View {
         .overlay(alignment: .topLeading) {
             if nookSettings.sidebarPosition == .left {
                 titleRow
-                    .frame(height: NookDesign.Spacing.sidebarTop)
-                    .padding(.leading, NookDesign.SidebarChrome.trafficLightsInset)
+                    .padding(.leading, titlePlacement.leading)
                     .padding(.trailing, NookDesign.Spacing.sidebarInset)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: NookDesign.Spacing.sidebarTop)
+                    .offset(y: titlePlacement.centerY - NookDesign.Spacing.sidebarTop / 2)
+                    .background {
+                        SidebarTitlePlacementReader { placement in
+                            if titlePlacement != placement { titlePlacement = placement }
+                        }
+                        .allowsHitTesting(false)
+                    }
             }
         }
         .padding(.bottom, NookDesign.Spacing.sidebarInset)
@@ -434,8 +444,7 @@ struct SpacesSideBarView: View {
         .environment(tabs)
     }
 
-    /// The sidebar toggle beside the traffic lights, then back, forward and reload at the
-    /// trailing edge unless the URL bar mode has them.
+    /// The sidebar toggle followed by the navigation controls when the URL bar is in the sidebar.
     private var titleRow: some View {
         // The history buttons drop out of a sidebar dragged too narrow for them.
         ViewThatFits(in: .horizontal) {
@@ -450,7 +459,6 @@ struct SpacesSideBarView: View {
                 browserManager.toggleSidebar(for: windowState)
             }
             .nookSidebarIconButtons()
-            Spacer(minLength: 0)
             if showsHistory, !nookSettings.topBarAddressView {
                 SidebarHistoryButtons()
                     .environmentObject(browserManager)
@@ -475,6 +483,72 @@ struct SpacesSideBarView: View {
     private var menuTransition: AnyTransition {
         .move(edge: nookSettings.sidebarPosition == .left ? .leading : .trailing)
             .combined(with: .opacity)
+    }
+}
+
+private struct SidebarTitlePlacement: Equatable {
+    let leading: CGFloat
+    let centerY: CGFloat
+
+    static let estimated = Self(leading: NookDesign.SidebarChrome.trafficLightsInset,
+                                centerY: NookDesign.Spacing.sidebarTop / 2)
+    static let fullscreen = Self(leading: NookDesign.Spacing.sidebarInset, centerY: estimated.centerY)
+}
+
+/// Measures the native zoom button in the header's coordinates, including the floating sidebar's inset.
+private struct SidebarTitlePlacementReader: NSViewRepresentable {
+    let update: (SidebarTitlePlacement) -> Void
+
+    func makeNSView(context: Context) -> Meter { Meter() }
+
+    func updateNSView(_ view: Meter, context: Context) {
+        view.update = update
+        view.scheduleMeasurement()
+    }
+
+    final class Meter: NSView {
+        var update: ((SidebarTitlePlacement) -> Void)?
+        private var measurementPending = false
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            let center = NotificationCenter.default
+            center.removeObserver(self)
+            guard let window else { return }
+            for name in [NSWindow.didResizeNotification, NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification] {
+                center.addObserver(self, selector: #selector(scheduleMeasurement), name: name, object: window)
+            }
+            if let zoom = window.standardWindowButton(.zoomButton) {
+                for nativeView in [zoom, zoom.superview].compactMap({ $0 }) {
+                    nativeView.postsFrameChangedNotifications = true
+                    center.addObserver(self, selector: #selector(scheduleMeasurement), name: NSView.frameDidChangeNotification, object: nativeView)
+                }
+            }
+            scheduleMeasurement()
+        }
+
+        override func layout() {
+            super.layout()
+            scheduleMeasurement()
+        }
+
+        @objc func scheduleMeasurement() {
+            guard !measurementPending else { return }
+            measurementPending = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                measurementPending = false
+                guard let window, !bounds.isEmpty else { return }
+                if window.styleMask.contains(.fullScreen) {
+                    update?(.fullscreen)
+                } else if let zoom = window.standardWindowButton(.zoomButton) {
+                    let rect = convert(zoom.bounds, from: zoom)
+                    let centerY = isFlipped ? rect.midY : bounds.maxY - rect.midY
+                    update?(SidebarTitlePlacement(leading: max(NookDesign.Spacing.sidebarInset, rect.maxX + NookDesign.SidebarChrome.gap),
+                                                 centerY: centerY))
+                }
+            }
+        }
     }
 }
 

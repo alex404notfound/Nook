@@ -87,7 +87,10 @@ public struct TabTree: Codable, Equatable, Sendable {
     /// Live ids of the item and everything under it, parents before children.
     public func subtree(of id: UUID) -> [UUID] {
         guard item(id) != nil else { return [] }
-        let groups = childrenByParent()
+        return subtree(of: id, groups: childrenByParent())
+    }
+
+    func subtree(of id: UUID, groups: [Parent: [Item]]) -> [UUID] {
         var out: [UUID] = []
         var stack = [id]
         while let next = stack.popLast() {
@@ -141,6 +144,11 @@ public struct TabTree: Codable, Equatable, Sendable {
     /// The loose tabs of a space's Tabs section that Clear closes: all but the trails holding a
     /// `keeping` tab. A kept tab outside this section keeps nothing.
     public func tabsToClear(in spaceID: UUID, keeping: [UUID]) -> [UUID] {
+        let kept = trailRoots(of: keeping)
+        return children(of: .tabs(spaceID: spaceID)).filter { !$0.isFolder && !kept.contains($0.id) }.map(\.id)
+    }
+
+    func trailRoots(of keeping: [UUID]) -> Set<UUID> {
         var kept = Set<UUID>()
         for id in keeping {
             var top = id
@@ -148,7 +156,7 @@ public struct TabTree: Codable, Equatable, Sendable {
             while let up = trailParent(of: top), seen.insert(up).inserted { top = up }
             kept.insert(top)
         }
-        return children(of: .tabs(spaceID: spaceID)).filter { !$0.isFolder && !kept.contains($0.id) }.map(\.id)
+        return kept
     }
 
     /// A live tab with children.

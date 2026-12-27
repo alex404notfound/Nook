@@ -68,7 +68,11 @@ extension TabsController {
         archiveShielded = shielded
         let roots = device.idleArchiveRoots(in: tree, olderThan: TimeInterval(hours) * 3600, keeping: shielded, now: now)
         if device.lastActive != before { save() }
+        #if os(macOS)
+        removeTrails(roots, from: .main, reason: .auto)
+        #else
         for root in roots { remove(root, promotingChildren: false, archiving: .auto) }
+        #endif
     }
 
     /// Tabs auto-archive must not touch: shown, playing, in picture in picture or capturing.
@@ -84,7 +88,11 @@ extension TabsController {
             if let split = window.split { ids.formUnion([split.leftItemID, split.rightItemID]) }
         }
         for page in sessions {
+            #if os(macOS)
+            let capturing = isCapturingMedia(page)
+            #else
             let capturing = page.primaryWebView.map { $0.cameraCaptureState != .none || $0.microphoneCaptureState != .none } ?? false
+            #endif
             if page.hasPlayingAudio || page.hasPiPActive || capturing || isOnScreen(page.itemID) { ids.insert(page.itemID) }
         }
         return ids

@@ -273,8 +273,13 @@ public final class PageSession: NSObject, Identifiable {
     /// The page's main response said `Cache-Control: no-store`, so its text stays out of history.
     @ObservationIgnored var pageAskedNotToStore = false
     @ObservationIgnored var hasFavicon: Bool = false
-    @ObservationIgnored var faviconFetchInFlight: Bool = false
     @ObservationIgnored var faviconFetchAttempts: Int = 0
+    #if os(macOS)
+    @ObservationIgnored private var privateFaviconKey: String?
+    @ObservationIgnored private var faviconRequest: (url: URL, task: Task<Void, Never>)?
+    #else
+    @ObservationIgnored var faviconFetchInFlight: Bool = false
+    #endif
     static let maxFaviconRetries = 3
 
     @ObservationIgnored var lastSampledDomain: String? = nil
@@ -585,6 +590,10 @@ public final class PageSession: NSObject, Identifiable {
 
     /// Final cleanup when the page ends (item closed, pinned page closed, window closed).
     func tearDown() {
+        #if os(macOS)
+        faviconRequest?.task.cancel()
+        faviconRequest = nil
+        #endif
         hasPiPActive = false
         unload()
         savedHistory = nil
@@ -677,9 +686,7 @@ public final class PageSession: NSObject, Identifiable {
         // Keep other windows displaying this page on the same URL.
         controller?.sessionDelegate?.navigateAcrossWindows(itemID, to: newURL)
 
-        Task { @MainActor in
-            await fetchAndSetFavicon(for: newURL)
-        }
+        requestFavicon(for: newURL)
     }
 
     /// Navigates to typed input with search engine normalization.
@@ -863,6 +870,10 @@ public final class PageSession: NSObject, Identifiable {
 
     /// Starts a favicon fetch when none has loaded yet, up to `maxFaviconRetries` failures.
     public func ensureFaviconLoaded() {
+        #if os(macOS)
+        guard !hasFavicon, faviconFetchAttempts < Self.maxFaviconRetries else { return }
+        requestFavicon(for: url)
+        #else
         guard !hasFavicon, !faviconFetchInFlight else { return }
         guard faviconFetchAttempts < Self.maxFaviconRetries else { return }
         faviconFetchInFlight = true
@@ -870,27 +881,99 @@ public final class PageSession: NSObject, Identifiable {
             await fetchAndSetFavicon(for: url)
             faviconFetchInFlight = false
         }
+        #endif
     }
 
-    /// Memory then disk cache, synchronously. Gives restored rows their favicon at once.
+    /// The sidebar, a navigation and its completion can all request the same icon.
+    /// Release this page's interest on navigation without cancelling another page's download.
+    func requestFavicon(for page: URL) {
+        #if os(macOS)
+        guard !isQuiet, page == url, faviconRequest?.url != page else { return }
+        faviconRequest?.task.cancel()
+        let task = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            await fetchAndSetFavicon(for: page)
+            if !Task.isCancelled { faviconRequest = nil }
+        }
+        faviconRequest = (page, task)
+        #else
+        Task { @MainActor [weak self] in await self?.fetchAndSetFavicon(for: page) }
+        #endif
+    }
+
+    /// On Mac a memory miss waits for the asynchronous lookup when this page is shown.
     func restoreFaviconFromCache() {
         guard url.scheme == "http" || url.scheme == "https", let host = FaviconCache.key(for: url) else { return }
-        if let cached = FaviconCache.shared.image(for: host) ?? FaviconCache.shared.imageFromDiskSync(for: host) {
+        #if os(macOS)
+        guard !isPrivate else { return }
+        let cached = FaviconCache.shared.image(for: host)
+        #else
+        let cached = FaviconCache.shared.image(for: host) ?? FaviconCache.shared.imageFromDiskSync(for: host)
+        #endif
+        if let cached {
             favicon = SwiftUI.Image(platformImage: cached)
             hasFavicon = true
         }
     }
 
-    func fetchAndSetFavicon(for url: URL) async {
+    private func fetchAndSetFavicon(for url: URL) async {
         // A reader page shows no icon, and this fetch would follow redirects past its gate.
         if isQuiet { return }
         let defaultFavicon = SwiftUI.Image(systemName: "globe")
+        #if os(macOS)
+        guard self.url == url, !Task.isCancelled else { return }
+        #endif
         guard url.scheme == "http" || url.scheme == "https", url.host != nil else {
+            #if os(macOS)
+            privateFaviconKey = nil
+            hasFavicon = false
+            #endif
             favicon = defaultFavicon
             return
         }
         let cacheKey = FaviconCache.key(for: url) ?? url.absoluteString
 
+        #if os(macOS)
+        let cache = FaviconCache.shared
+        if isPrivate {
+            // Private windows share only simultaneous requests within their ephemeral profile.
+            // Each page keeps its own result. No shared cookies, memory cache or disk entries.
+            if privateFaviconKey == cacheKey {
+                hasFavicon = true
+                return
+            }
+            privateFaviconKey = nil
+            guard let root = URL(string: "/favicon.ico", relativeTo: url)?.absoluteURL else { return }
+            let session = Self.privateFaviconSession
+            faviconFetchAttempts += 1
+            let icon = await cache.request(for: cacheKey, privateProfile: profile?.id ?? itemID) {
+                await FaviconCache.downloadRoot(root, using: session)
+            }
+            guard self.url == url, !Task.isCancelled else { return }
+            privateFaviconKey = icon == nil ? nil : cacheKey
+            hasFavicon = icon != nil
+            favicon = icon.map { SwiftUI.Image(platformImage: $0) } ?? defaultFavicon
+            return
+        }
+
+        let cached = await cache.cachedImage(for: cacheKey)
+        guard self.url == url, !Task.isCancelled else { return }
+        if let cached {
+            favicon = SwiftUI.Image(platformImage: cached)
+            hasFavicon = true
+            guard await cache.isStale(cacheKey), self.url == url, !Task.isCancelled else { return }
+        }
+        faviconFetchAttempts += 1
+        let icon = await cache.download(for: url, key: cacheKey, replacing: cached)
+        guard self.url == url, !Task.isCancelled else { return }
+        if let icon {
+            favicon = SwiftUI.Image(platformImage: icon)
+            hasFavicon = true
+        } else if cached == nil {
+            favicon = defaultFavicon
+            hasFavicon = false
+        }
+        #else
         // Show the cached icon at once, and refetch it once a day so a site's new icon replaces the old one.
         let cached = await FaviconCache.shared.cachedImage(for: cacheKey)
         if let cached {
@@ -924,8 +1007,10 @@ public final class PageSession: NSObject, Identifiable {
         // A failed refresh keeps the cached icon; otherwise hasFavicon stays false so
         // ensureFaviconLoaded() can retry.
         if cached == nil { favicon = defaultFavicon }
+        #endif
     }
 
+    #if !os(macOS)
     private static func fetchFaviconImage(for url: URL) async -> PlatformImage? {
         do {
             let favicon = try await FaviconFinder(url: url)
@@ -937,6 +1022,7 @@ public final class PageSession: NSObject, Identifiable {
             return nil
         }
     }
+    #endif
 
     /// What private pages fetch their favicon with. An ephemeral config still holds cookies in
     /// memory for the life of the process, so a favicon endpoint could hand back an identifier
@@ -952,6 +1038,7 @@ public final class PageSession: NSObject, Identifiable {
         return URLSession(configuration: config)
     }()
 
+    #if !os(macOS)
     private static func downloadImage(from url: URL, isPrivate: Bool) async -> PlatformImage? {
         do {
             let session = isPrivate ? privateFaviconSession : URLSession.shared
@@ -962,6 +1049,7 @@ public final class PageSession: NSObject, Identifiable {
             return nil
         }
     }
+    #endif
 
     // MARK: - Context Menu
 

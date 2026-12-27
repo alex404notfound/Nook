@@ -11,6 +11,9 @@
 
 import Foundation
 import SwiftUI
+#if os(macOS)
+import ImageIO
+#endif
 
 public final class FaviconCache: @unchecked Sendable {
     public static let shared = FaviconCache()
@@ -28,14 +31,30 @@ public final class FaviconCache: @unchecked Sendable {
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "favicon.cache", attributes: .concurrent)
 
-    public let directory: URL = {
-        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-        let dir = caches.appendingPathComponent("FaviconCache")
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }()
+    #if os(macOS)
+    private struct Request: Hashable {
+        let host: String
+        let privateProfile: UUID?
+    }
 
-    private init() {}
+    private final class Download: @unchecked Sendable {
+        let task: Task<PlatformImage?, Never>
+        var waiters = 0 // protected by the cache lock
+
+        init(_ fetch: @escaping @Sendable () async -> PlatformImage?) {
+            task = Task.detached(priority: .utility, operation: fetch)
+        }
+    }
+    private var downloads: [Request: Download] = [:]
+    #endif
+
+    public let directory: URL
+
+    init(directory: URL? = nil) {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        self.directory = directory ?? caches.appendingPathComponent("FaviconCache")
+        try? FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true)
+    }
 
     /// Cache key for a page: the host, plus `_port` when the port is not the scheme's default.
     public static func key(for url: URL) -> String? {
@@ -91,6 +110,61 @@ public final class FaviconCache: @unchecked Sendable {
 
     // MARK: - Store
 
+    #if os(macOS)
+    /// All callers for one site share the work, even when several history rows appear together.
+    /// Private results are returned to their pages and never enter either shared cache.
+    func request(for key: String, privateProfile: UUID? = nil, replacing stale: PlatformImage? = nil,
+                 fetch: @escaping @Sendable () async -> PlatformImage?) async -> PlatformImage? {
+        guard !Task.isCancelled else { return nil }
+        let id = Request(host: key, privateProfile: privateProfile)
+        let download = lock.withLock {
+            let download = downloads[id] ?? Download { [weak self] in
+                // A different caller may have filled the cache since the initial disk lookup.
+                if privateProfile == nil, let latest = self?.image(for: key), latest !== stale { return latest }
+                guard !Task.isCancelled, let result = await fetch(), !Task.isCancelled else { return nil }
+                if privateProfile == nil { self?.store(result, for: key) }
+                return result
+            }
+            downloads[id] = download
+            download.waiters += 1
+            return download
+        }
+        return await withTaskCancellationHandler {
+            let result = await download.task.value
+            lock.withLock {
+                if downloads[id] === download { downloads[id] = nil }
+            }
+            return Task.isCancelled ? nil : result
+        } onCancel: {
+            let cancel = self.lock.withLock {
+                download.waiters -= 1
+                guard download.waiters == 0, self.downloads[id] === download else { return false }
+                self.downloads[id] = nil
+                return true
+            }
+            if cancel { download.task.cancel() }
+        }
+    }
+
+    /// Enough pixels for a 32 pt Retina tile. Avoid decoding launch icons at their original size.
+    static let iconPixels = 64
+
+    static func thumbnail(_ data: Data) -> PlatformImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: iconPixels,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            // AppKit also accepts vector formats that ImageIO does not thumbnail.
+            return PlatformImage(data: data)
+        }
+        return PlatformImage(cgImage: image, size: .zero)
+    }
+    #endif
+
     /// Stores in memory and writes a PNG to disk.
     public func store(_ image: PlatformImage, for key: String) {
         store(image, for: key, toDisk: true)
@@ -99,17 +173,32 @@ public final class FaviconCache: @unchecked Sendable {
     func store(_ image: PlatformImage, for key: String, toDisk: Bool) {
         insert(Entry(nsImage: image, image: SwiftUI.Image(platformImage: image)), for: key)
         guard toDisk else { return }
-        // PNG encoding is CPU work, not I/O; do it on the caller.
-        guard let png = image.pngData() else { return }
         let url = fileURL(key)
+        #if os(macOS)
+        // Keep encoding off the main actor and ordered with cache reads and clears.
+        queue.async(flags: .barrier) {
+            guard let png = image.pngData() else { return }
+            try? png.write(to: url)
+        }
+        #else
+        guard let png = image.pngData() else { return }
         queue.async(flags: .barrier) {
             try? png.write(to: url)
         }
+        #endif
     }
 
     // MARK: - Maintenance
 
     public func clear() {
+        #if os(macOS)
+        let pending = lock.withLock {
+            let pending = Array(downloads.values)
+            downloads.removeAll()
+            return pending
+        }
+        for download in pending { download.task.cancel() }
+        #endif
         lock.withLock {
             memory.removeAll()
             order.removeAll()
@@ -170,6 +259,10 @@ public final class FaviconCache: @unchecked Sendable {
 
     private func readFromDisk(_ key: String) -> PlatformImage? {
         guard let data = try? Data(contentsOf: fileURL(key)) else { return nil }
+        #if os(macOS)
+        return Self.thumbnail(data)
+        #else
         return PlatformImage(data: data)
+        #endif
     }
 }

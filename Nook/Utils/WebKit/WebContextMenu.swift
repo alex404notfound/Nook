@@ -19,6 +19,7 @@ enum WebContextMenuItem {
     case pageTranslate
     case pagePrint
     case pageViewSource
+    case videoPictureInPicture
 
     case linkOpenInNewTab
     case linkOpenInNewWindow
@@ -47,7 +48,21 @@ enum WebContextMenuItem {
         on webView: FocusableWKWebView,
         baseMenu: NSMenu
     ) -> [NSMenuItem] {
-        let items = cleanedItems(content(for: payload))
+        // The bridge reports a video as a page. Keep WebKit's original media actions
+        // and their target, which can be a specific video inside a frame.
+        if baseMenu.items.contains(where: { item in
+            guard let id = item.identifier?.rawValue else { return false }
+            return id.contains("PictureInPicture")
+        }) {
+            return baseMenu.items
+        }
+
+        var items = cleanedItems(content(for: payload))
+        // YouTube's player overlays can receive the second right-click instead of the video.
+        if case .page = payload, let session = webView.owningSession,
+           session.hasVideoContent || session.hasPiPActive {
+            items.insert(contentsOf: [.videoPictureInPicture, .separator], at: 0)
+        }
         return items.compactMap { $0.makeMenuItem(on: webView, payload: payload, baseMenu: baseMenu) }
     }
 
@@ -134,6 +149,8 @@ enum WebContextMenuItem {
         case .pageTranslate: return webView.owningSession?.isTranslated == true ? "Show Original" : "Translate Page"
         case .pagePrint: return "Print…"
         case .pageViewSource: return "View Page Source"
+        case .videoPictureInPicture:
+            return webView.owningSession?.hasPiPActive == true ? "Exit Picture in Picture" : "Enter Picture in Picture"
         case .linkOpenInNewTab: return "Open Link in New Tab"
         // A new window is a regular one, so a private page leaves it out.
         case .linkOpenInNewWindow: return webView.owningSession?.isPrivate == true ? nil : "Open Link in New Window"
@@ -174,6 +191,9 @@ enum WebContextMenuItem {
     @MainActor
     private func performAction(on webView: FocusableWKWebView, payload: WebContextMenuPayload) {
         switch self {
+        case .videoPictureInPicture:
+            guard let session = webView.owningSession else { return }
+            PiPManager.shared.requestPiP(for: session, webView: webView)
         case .pageBack:
             if let session = webView.owningSession { session.goBack(in: webView) } else { webView.goBack() }
         case .pageForward:

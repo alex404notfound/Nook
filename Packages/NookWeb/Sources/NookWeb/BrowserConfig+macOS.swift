@@ -11,6 +11,7 @@ import WebKit
 
 extension BrowserConfiguration {
     static func applyPlatformPreferences(to config: WKWebViewConfiguration) {
+        config.defaultWebpagePreferences.preferredContentMode = .desktop
         // No clipboard overrides here. Setting `javaScriptCanAccessClipboard` and `DOMPasteAllowed`
         // together makes WebKit's requestDOMPasteAccess return granted before it reaches the
         // user-gesture check, so any page could read the clipboard silently. Safari does not set

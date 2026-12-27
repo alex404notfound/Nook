@@ -8,6 +8,10 @@ import UniformTypeIdentifiers
 // Simple subclass to ensure clicking a webview focuses its tab in the app state
 @MainActor
 final class FocusableWKWebView: WKWebView, SessionWebView {
+    /// A background page can choose its layout before it ever reaches the compositor.
+    /// Start at the normal browser window size until the view has a real container.
+    static let initialPageFrame = NSRect(x: 0, y: 0, width: 1200, height: 800)
+
     weak var owningSession: PageSession?
     var contextMenuBridge: WebContextMenuBridge?
     nonisolated private static let imageContentTypes: [UTType] = [

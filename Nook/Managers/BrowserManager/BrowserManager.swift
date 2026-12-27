@@ -541,23 +541,36 @@ class BrowserManager: ObservableObject {
     // MARK: - Startup Loading
 
     private var startupWaitedForContentBlocker = false
-    private var startupWarmTasks: [UUID: Task<Void, Never>] = [:]
+    private var startupWarmTasks: [UUID: (spaceID: UUID, task: Task<Void, Never>)] = [:]
+
+    func cancelStartupWarming(for windowID: UUID) {
+        startupWarmTasks.removeValue(forKey: windowID)?.task.cancel()
+    }
+
+    func cancelStartupWarming() {
+        for warming in startupWarmTasks.values { warming.task.cancel() }
+        startupWarmTasks.removeAll()
+    }
 
     /// Loads a newly registered window's selected page. With "Last Tab, Favorites & Space" the
     /// space's other tabs-section pages then warm one at a time; pinned tabs and favorites load
     /// when selected.
     private func applyStartupLoadMode(for windowState: BrowserWindowState) {
+        let windowID = windowState.id
+        cancelStartupWarming(for: windowID)
         // Content blocking should be active before the first navigation, otherwise the startup
         // page loads without scriptlets/cosmetics. Warm activation is ~0.3s (cache hit); a cold
         // compile after a list change is several seconds, so the wait is capped at 2s.
         if !startupWaitedForContentBlocker, !contentBlockerManager.isEnabled,
            let activation = contentBlockerManager.activationTask {
             startupWaitedForContentBlocker = true
+            let openingSpace = windowState.spaceID
             Task { @MainActor [weak self, weak windowState] in
                 let interval = BrowserPerformance.signposter.beginInterval("StartupBlockerWait")
                 _ = await TaskDeadline.wait(for: activation, timeout: .seconds(2))
                 BrowserPerformance.signposter.endInterval("StartupBlockerWait", interval)
-                guard let self, let windowState else { return }
+                guard let self, let windowState, self.windowRegistry?.windows[windowID] === windowState,
+                      windowState.spaceID == openingSpace else { return }
                 self.applyStartupLoadMode(for: windowState)
             }
             return
@@ -574,37 +587,33 @@ class BrowserManager: ObservableObject {
         let warmIDs = tabs.rows(space: spaceID)
             .filter { $0.section == .tabs && !$0.item.isFolder && $0.item.id != selected }
             .map(\.item.id)
-        startupWarmTasks[windowState.id]?.cancel()
-        startupWarmTasks[windowState.id] = Task { @MainActor [weak self, weak windowState] in
-            defer { if let windowState { self?.startupWarmTasks[windowState.id] = nil } }
+        guard !warmIDs.isEmpty else { return }
+        let task = Task { @MainActor [weak self, weak windowState] in
+            // Cancellation removes the entry synchronously. A replacement can already be running.
+            defer { if !Task.isCancelled { self?.startupWarmTasks[windowID] = nil } }
             // Wait for the visible page before competing for WebKit and network resources.
             if let view = selected.flatMap({ self?.tabs.session(for: $0)?.webView }),
-               !(await Self.waitForStartupNavigation(view)) { return }
+               !(await StartupNavigation.wait(for: view)) { return }
             for id in warmIDs {
                 do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
                 guard !Task.isCancelled, let self, let windowState,
-                      self.windowRegistry?.windows[windowState.id] != nil,
+                      self.windowRegistry?.windows[windowID] === windowState,
+                      windowState.spaceID == spaceID,
+                      self.nookSettings?.startupLoadMode == .favoritesAndSpace,
                       self.compositorManager.allowsBackgroundWarming,
-                      self.tabs.item(id) != nil,
-                      let session = self.tabs.ensureSession(for: id) else { return }
-                guard session.isUnloaded else { continue }
+                      !NSApp.isHidden, let window = windowState.window, window.isVisible, !window.isMiniaturized,
+                      NSApp.isActive || !self.compositorManager.mode.unloadsOnBackground
+                else { return }
+                // The item may have been closed, moved, pinned or opened since launch.
+                guard self.tabs.section(of: id) == .tabs(spaceID: spaceID),
+                      !self.tabs.isOnScreen(id),
+                      let session = self.tabs.ensureSession(for: id), session.isUnloaded else { continue }
                 self.compositorManager.load(session)
                 if let view = session.webView,
-                   !(await Self.waitForStartupNavigation(view)) { return }
+                   !(await StartupNavigation.wait(for: view)) { return }
             }
         }
-    }
-
-    /// Abort speculative warming after a slow page; other tabs remain available on demand.
-    private static func waitForStartupNavigation(_ webView: WKWebView) async -> Bool {
-        let completion = Task { @MainActor in
-            for await loading in webView.publisher(for: \.isLoading, options: [.initial, .new]).values {
-                if !loading || Task.isCancelled { return }
-            }
-        }
-        let finished = await TaskDeadline.wait(for: completion, timeout: .seconds(10))
-        completion.cancel()
-        return finished
+        startupWarmTasks[windowID] = (spaceID, task)
     }
 
     // MARK: - Space Switching
@@ -612,6 +621,10 @@ class BrowserManager: ObservableObject {
     /// A window changed space. A space owns its login context, so cookies, cache and history
     /// follow it. Only the active window's space sets the app-wide managers.
     func windowSpaceChanged(_ windowState: BrowserWindowState) {
+        // Focus changes also reach this method, even when the window kept its space.
+        if let warming = startupWarmTasks[windowState.id], warming.spaceID != windowState.spaceID {
+            cancelStartupWarming(for: windowState.id)
+        }
         ExtensionSetRegistry.shared.windowSpaceChanged(windowState)
         guard !windowState.isIncognito else { return }
         guard windowRegistry?.activeWindow == nil || windowRegistry?.activeWindow?.id == windowState.id else { return }
@@ -752,8 +765,8 @@ class BrowserManager: ObservableObject {
     func showFindBar() {
         if findManager.isFindBarVisible {
             findManager.hideFindBar()
-        } else {
-            findManager.showFindBar(for: tabs.activeWindowSession)
+        } else if let id = windowRegistry?.activeWindowId {
+            findManager.showFindBar(for: tabs.activeWindowSession, in: id)
         }
     }
 

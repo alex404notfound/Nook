@@ -9,8 +9,13 @@
 import SwiftUI
 import NookDesign
 import NookUI
+import NookWeb
 
 struct FindBarView: View {
+    @Environment(BrowserWindowState.self) private var windowState
+    @Environment(WindowRegistry.self) private var registry
+    @Environment(TabsController.self) private var tabs
+    private var isVisible: Bool { findManager.windowID == windowState.id }
     @ObservedObject var findManager: FindManager
     @FocusState private var isTextFieldFocused: Bool
 
@@ -36,16 +41,15 @@ struct FindBarView: View {
                                 .foregroundColor(.secondary)
                                 .font(NookDesign.Font.body)
 
-                            TextField("Find in page", text: $findManager.searchText)
+                            TextField("Find in page", text: Binding(
+                                get: { findManager.searchText }, set: { findManager.search(for: $0) }
+                            ))
                                 .textFieldStyle(.plain)
                                 .font(NookDesign.Font.body)
                                 .frame(width: 160)
                                 .focused($isTextFieldFocused)
                                 .onSubmit {
                                     findManager.findNext()
-                                }
-                                .onChange(of: findManager.searchText) { _, newValue in
-                                    findManager.search(for: newValue, in: findManager.currentSession)
                                 }
                         }
 
@@ -144,12 +148,21 @@ struct FindBarView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // Fade and blur out on hide
-        .opacity(findManager.isFindBarVisible ? 1 : 0)
-        .blur(radius: findManager.isFindBarVisible ? 0 : 8)
-        .allowsHitTesting(findManager.isFindBarVisible)
-        .animation(NookDesign.Motion.standard, value: findManager.isFindBarVisible)
+        .opacity(isVisible ? 1 : 0)
+        .blur(radius: isVisible ? 0 : 8)
+        .allowsHitTesting(isVisible)
+        .animation(NookDesign.Motion.standard, value: isVisible)
+        .onChange(of: isVisible ? tabs.activeWindowSession?.itemID : nil) {
+            guard isVisible else { return }
+            if registry.activeWindowId == windowState.id {
+                findManager.updateCurrentSession(tabs.activeWindowSession)
+            }
+        }
+        .onChange(of: registry.activeWindowId) {
+            if isVisible && registry.activeWindowId != windowState.id { findManager.hideFindBar() }
+        }
         // Focus management
-        .onChange(of: findManager.isFindBarVisible) { _, isVisible in
+        .onChange(of: isVisible) { _, isVisible in
             if isVisible {
                 DispatchQueue.main.async {
                     isTextFieldFocused = true

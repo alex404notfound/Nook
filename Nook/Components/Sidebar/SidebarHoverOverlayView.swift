@@ -28,23 +28,10 @@ struct SidebarHoverOverlayView: View {
         // Only render overlay plumbing when the real sidebar is collapsed
         if !windowState.isSidebarVisible {
             ZStack(alignment: nookSettings.sidebarPosition == .left ? .leading : .trailing) {
-                // Edge hover hotspot
-                Color.clear
-                    .frame(width: hoverManager.triggerWidth)
-                    .contentShape(Rectangle())
-                    .onHoverTracking { isIn in
-                        if isIn && !windowState.isSidebarVisible {
-                            withAnimation(NookDesign.Motion.quick) {
-                                hoverManager.isOverlayVisible = true
-                            }
-                        }
-                        NSCursor.arrow.set()
-                    }
-
                 if hoverManager.isOverlayVisible {
                     SpacesSideBarView()
                         .spaceThemeAppearance(overlayTheme)
-                        .frame(width: windowState.sidebarWidth)
+                        .frame(width: HoverSidebarManager.overlayWidth(for: windowState))
                         .environmentObject(browserManager)
                         .environment(windowState)
                         .environment(commandPalette)
@@ -66,7 +53,10 @@ struct SidebarHoverOverlayView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: nookSettings.sidebarPosition == .left ? .topLeading : .topTrailing)
-            // Container remains passive; only overlay/hotspot intercept
+            .background {
+                SidebarPointerTracking(update: hoverManager.updateVisibility)
+                    .allowsHitTesting(false)
+            }
         }
     }
 
@@ -83,5 +73,34 @@ struct SidebarHoverOverlayView: View {
             .spaceThemeAppearance(overlayTheme)
             .overlay(windowState.isIncognito ? NookDesign.Surface.privateTint : Color.clear)
             .overlay(Rectangle().fill(NookDesign.Surface.agentGradient).opacity(isAgent ? NookDesign.Surface.agentChromeOpacity : 0))
+    }
+}
+
+/// A native tracking area keeps receiving mouse movement when WebKit owns the pointer.
+private struct SidebarPointerTracking: NSViewRepresentable {
+    let update: (NSPoint) -> Void
+
+    func makeNSView(context: Context) -> TrackingView {
+        let view = TrackingView()
+        view.addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: view))
+        return view
+    }
+
+    func updateNSView(_ view: TrackingView, context: Context) {
+        view.update = update
+    }
+
+    final class TrackingView: NSView {
+        var update: ((NSPoint) -> Void)?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func mouseEntered(with event: NSEvent) { report(event) }
+        override func mouseExited(with event: NSEvent) { report(event) }
+        override func mouseMoved(with event: NSEvent) { report(event) }
+
+        private func report(_ event: NSEvent) {
+            if let window { update?(window.convertPoint(toScreen: event.locationInWindow)) }
+        }
     }
 }

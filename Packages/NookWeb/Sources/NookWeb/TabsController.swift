@@ -260,20 +260,23 @@ public final class TabsController {
     /// Runs one tree edit. Main-tree edits push their undo change and save; private edits never save.
     /// Tree errors are logged and leave state unchanged.
     @discardableResult
-    func perform(_ owner: Owner, _ label: String, undoable: Bool = true, _ body: (inout TabTree) throws -> Change) -> Change? {
+    func perform(_ owner: Owner, _ label: String, undoable: Bool = true, prune: Bool = true,
+                 _ body: (inout TabTree) throws -> Change) -> Change? {
         do {
             switch owner {
             case .main:
                 var copy = tree
                 let change = try body(&copy)
+                guard !change.isEmpty else { return change }
                 tree = copy
                 if undoable { pushUndo(change) }
-                device.prune(against: tree)
+                if prune { device.prune(against: tree) }
                 save()
                 return change
             case .privateWindow(let window):
                 var copy = window.privateTree ?? TabTree()
                 let change = try body(&copy)
+                guard !change.isEmpty else { return change }
                 window.privateTree = copy
                 return change
             }
@@ -315,20 +318,28 @@ public final class TabsController {
     }
 
     #if os(macOS)
+    private func hasOpenPage(_ itemID: UUID, in owner: Owner) -> Bool {
+        switch owner {
+        case .main: device.openPages[itemID] != nil || liveSessions[itemID] != nil
+        case .privateWindow(let window): window.privateSessions[itemID] != nil
+        }
+    }
+
+    public func sidebarRows(space spaceID: UUID, keeping: [UUID] = []) -> SidebarRows {
+        guard let owner = owner(ofSpace: spaceID) else { return SidebarRows() }
+        return tree(owner).sidebarRows(space: spaceID, openFolders: openFolders(owner), keeping: keeping) {
+            hasOpenPage($0, in: owner)
+        }
+    }
+
     /// Open pages in sidebar order, including tabs inside collapsed folders and unloaded tabs.
     public func openTabs(inSpace spaceID: UUID) -> [Item] {
         guard let owner = owner(ofSpace: spaceID) else { return [] }
         let source = tree(owner)
-        func hasOpenPage(_ itemID: UUID) -> Bool {
-            switch owner {
-            case .main: device.openPages[itemID] != nil || liveSessions[itemID] != nil
-            case .privateWindow(let window): window.privateSessions[itemID] != nil
-            }
-        }
-        let favorites = source.favorites(of: spaceID).filter { hasOpenPage($0.id) }
+        let favorites = source.favorites(of: spaceID).filter { hasOpenPage($0.id, in: owner) }
         let rows = source.visibleRows(space: spaceID, openFolders: nil)
         return favorites + rows.compactMap { row in
-            guard !row.item.isFolder, row.section == .tabs || hasOpenPage(row.id) else { return nil }
+            guard !row.item.isFolder, row.section == .tabs || hasOpenPage(row.id, in: owner) else { return nil }
             return row.item
         }
     }
@@ -459,11 +470,7 @@ public final class TabsController {
     }
 
     public func isVisibleInAnyWindow(_ itemID: UUID) -> Bool {
-        allWindows.contains { window in
-            window.selectedItemID == itemID
-                || window.split?.leftItemID == itemID
-                || window.split?.rightItemID == itemID
-        }
+        allWindows.contains { shows(itemID, in: $0) }
     }
 
     /// Visible somewhere, including a window's picture-in-picture, so not a candidate to unload.
@@ -586,8 +593,17 @@ public final class TabsController {
 
     // MARK: - Page Ownership
 
-    private func shows(_ itemID: UUID, in window: BrowserWindowState) -> Bool {
-        window.selectedItemID == itemID || window.split?.leftItemID == itemID || window.split?.rightItemID == itemID
+    /// Whether this window displays the item as its selected tab or the other visible split pane.
+    public func shows(_ itemID: UUID, in window: BrowserWindowState) -> Bool {
+        let selected = window.selectedItemID
+        if selected == itemID { return true }
+        guard let split = window.split else { return false }
+        #if os(macOS)
+        // A saved pair stays in the sidebar when another tab or space takes its place.
+        // Only the selected pane and its partner are actually mounted by the compositor.
+        guard selected == split.leftItemID || selected == split.rightItemID else { return false }
+        #endif
+        return split.leftItemID == itemID || split.rightItemID == itemID
     }
 
     /// The window that shows the item's live page: the last window to select or claim it while
@@ -617,8 +633,7 @@ public final class TabsController {
     }
 
     public func refreshWindows(showing itemID: UUID) {
-        for window in allWindows
-        where window.selectedItemID == itemID || window.split?.leftItemID == itemID || window.split?.rightItemID == itemID {
+        for window in allWindows where shows(itemID, in: window) {
             window.refreshCompositor()
         }
     }
@@ -631,7 +646,9 @@ public final class TabsController {
         guard let owner = owner(ofItem: itemID) else { return }
         if case .main = owner { livePageCommitted(url, itemID: itemID) }
         guard tree(owner).scope(of: itemID) == .synced else {
-            perform(owner, "setURL", undoable: false) { try $0.setURL(itemID, url) }
+            // Page metadata cannot invalidate device references. Both commit and finish
+            // report the URL, so let perform discard the duplicate change.
+            perform(owner, "setURL", undoable: false, prune: false) { try $0.setURL(itemID, url) }
             return
         }
         // Private windows keep no open-page state.
@@ -650,7 +667,7 @@ public final class TabsController {
             save()
             return
         }
-        perform(owner, "setPageTitle", undoable: false) { try $0.setPageTitle(itemID, title) }
+        perform(owner, "setPageTitle", undoable: false, prune: false) { try $0.setPageTitle(itemID, title) }
     }
 
     // MARK: - Device State Edits

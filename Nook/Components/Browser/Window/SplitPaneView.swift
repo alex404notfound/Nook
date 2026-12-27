@@ -10,7 +10,6 @@
 import AppKit
 import SwiftUI
 import NookDesign
-import NookSettings
 import NookTabsCore
 import NookUI
 import NookWeb
@@ -28,16 +27,19 @@ final class SplitPaneView: NSView {
     let itemID: UUID
     /// The page view's parent. It fills the pane; the controls float over it.
     let content = NSView()
-    private let maskLayer = CAShapeLayer()
-    private weak var settings: NookSettingsService?
 
     init(frame: NSRect, side: SplitViewManager.Side, itemID: UUID, browserManager: BrowserManager, windowState: BrowserWindowState, hoverManager: HoverSidebarManager) {
         self.side = side
         self.itemID = itemID
-        self.settings = browserManager.nookSettings
         super.init(frame: frame)
         wantsLayer = true
-        layer?.mask = maskLayer
+        // The compositor clips the outside edges. Only round the corners facing the gutter.
+        layer?.cornerRadius = NookDesign.Radius.page
+        layer?.cornerCurve = .continuous
+        layer?.maskedCorners = side == .left
+            ? [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
+            : [.layerMinXMinYCorner, .layerMinXMaxYCorner]
+        layer?.masksToBounds = true
         viewDidChangeEffectiveAppearance()
         content.frame = bounds
         content.autoresizingMask = [.width, .height]
@@ -84,7 +86,6 @@ final class SplitPaneView: NSView {
             buttons.topAnchor.constraint(equalTo: topAnchor, constant: inset),
             buttons.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -inset),
         ])
-        updateMask()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -98,24 +99,6 @@ final class SplitPaneView: NSView {
         view.frame = content.bounds
         view.autoresizingMask = [.width, .height]
         view.isHidden = false
-    }
-
-    override func setFrameSize(_ newSize: NSSize) {
-        super.setFrameSize(newSize)
-        updateMask()
-    }
-
-    private func updateMask() {
-        let radius = NookDesign.Radius.page
-        // Toggling the border resizes the pane, so this reruns through setFrameSize.
-        let outer = settings?.hideWebContentBorder == true ? 0 : radius
-        maskLayer.path = TabCompositorWrapper.createUnevenRoundedRectPath(
-            rect: bounds,
-            topLeadingRadius: side == .left ? 0 : radius,
-            bottomLeadingRadius: side == .left ? outer : radius,
-            bottomTrailingRadius: side == .right ? outer : radius,
-            topTrailingRadius: side == .right ? 0 : radius
-        )
     }
 }
 

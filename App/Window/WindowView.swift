@@ -172,14 +172,14 @@ struct WindowView: View {
         // Lifecycle management
         .onAppear {
             browserManager.openSettingsAction = openSettings
-            hoverSidebarManager.attach(browserManager: browserManager)
-            hoverSidebarManager.windowRegistry = windowRegistry
-            hoverSidebarManager.nookSettings = nookSettings
-            hoverSidebarManager.start()
+            hoverSidebarManager.start(for: windowState, settings: nookSettings)
             applyAccent(spaceAccentHex)
         }
         .onDisappear {
             hoverSidebarManager.stop()
+        }
+        .onChange(of: windowState.isSidebarVisible) {
+            hoverSidebarManager.updateVisibility(at: NSEvent.mouseLocation)
         }
         // Handle shortcut conflict notifications
         .onReceive(NotificationCenter.default.publisher(for: .shortcutConflictDetected)) { notification in
@@ -339,9 +339,9 @@ struct WindowView: View {
 
     @ViewBuilder
     private func WebContent() -> some View {
-        let cornerRadius = NookDesign.Radius.page
-        let hasTopBar = nookSettings.topBarAddressView
         let bordered = !nookSettings.hideWebContentBorder
+        let cornerRadius = bordered ? NookDesign.Radius.page : 0
+        let hasTopBar = nookSettings.topBarAddressView
 
         ZStack(alignment: .top) {
             VStack(spacing: 0) {
@@ -396,7 +396,7 @@ struct WindowView: View {
             }
         }
         .overlay {
-            if aiService.isExecutingTools {
+            if aiService.executingToolWindowID == windowState.id {
                 ToolExecutionGlowView()
                     .transition(.opacity.animation(.easeInOut(duration: 0.3)))
                     .allowsHitTesting(false)

@@ -21,15 +21,17 @@ class CommandPalette {
     /// Whether pressing Return should navigate the current tab (vs creating new tab)
     var shouldNavigateCurrentTab: Bool = false
 
+    /// Changes on every open, including when the palette and its prefill are unchanged.
+    private(set) var openRequest = 0
+
     // MARK: - Actions
 
     /// Open the command palette with optional prefill text
     func open(prefill: String = "", navigateCurrentTab: Bool = false) {
         prefilledText = prefill
         self.shouldNavigateCurrentTab = navigateCurrentTab
-        DispatchQueue.main.async {
-            self.isVisible = true
-        }
+        isVisible = true
+        openRequest &+= 1
     }
 
     /// Open the command palette with the current tab's URL

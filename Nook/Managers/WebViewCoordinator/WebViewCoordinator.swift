@@ -116,7 +116,7 @@ class WebViewCoordinator {
         // Fresh user content controller per view: handlers are keyed by name.
         configuration.userContentController = BrowserConfiguration.shared.freshUserContentController()
 
-        let newWebView = FocusableWKWebView(frame: .zero, configuration: configuration)
+        let newWebView = FocusableWKWebView(frame: FocusableWKWebView.initialPageFrame, configuration: configuration)
         newWebView.navigationDelegate = session
         newWebView.uiDelegate = session
         newWebView.allowsBackForwardNavigationGestures = true
@@ -171,10 +171,9 @@ class WebViewCoordinator {
             removeWebViewFromContainers(webView)
             if let session = tabs.session(for: itemID) {
                 if session.webView === webView {
-                    let stillShown = tabs.regularWindows.contains { window in
-                        window.id != windowId && (window.selectedItemID == itemID
-                            || window.split?.leftItemID == itemID || window.split?.rightItemID == itemID)
-                    } || tabs.privateWindows.contains { $0.id != windowId && $0.selectedItemID == itemID }
+                    let stillShown = tabs.allWindows.contains {
+                        $0.id != windowId && tabs.shows(itemID, in: $0)
+                    }
                     if stillShown {
                         tabs.refreshWindows(showing: itemID)
                     } else {

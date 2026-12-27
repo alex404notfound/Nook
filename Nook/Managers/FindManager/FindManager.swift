@@ -11,113 +11,100 @@ import SwiftUI
 import NookWeb
 
 @MainActor
-class FindManager: ObservableObject {
-    @Published var isFindBarVisible: Bool = false
-    @Published var searchText: String = ""
-    @Published var matchCount: Int = 0
-    @Published var currentMatchIndex: Int = 0
-    @Published var isSearching: Bool = false
-    
-    var currentSession: PageSession?
-    
-    func showFindBar(for session: PageSession? = nil) {
+final class FindManager: ObservableObject {
+    @Published private(set) var windowID: UUID?
+    @Published private(set) var searchText = ""
+    @Published private(set) var matchCount = 0
+    @Published private(set) var currentMatchIndex = 0
+    @Published private(set) var isSearching = false
+
+    var isFindBarVisible: Bool { windowID != nil }
+    private weak var currentSession: PageSession?
+    private var pendingSearch: Task<Void, Never>?
+    private var revision = 0
+
+    func showFindBar(for session: PageSession?, in windowID: UUID) {
+        reset()
         currentSession = session
-        isFindBarVisible = true
-        searchText = ""
-        matchCount = 0
-        currentMatchIndex = 0
+        self.windowID = windowID
     }
 
     func hideFindBar() {
-        // Clear highlights from current tab before hiding
-        if let session = currentSession {
-            session.clearFindInPage()
-        }
-
-        isFindBarVisible = false
-        // Delay clearing text until animation completes (0.25s)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            self?.searchText = ""
-            self?.matchCount = 0
-            self?.currentMatchIndex = 0
-            self?.currentSession = nil
-        }
+        windowID = nil
+        reset()
+        currentSession = nil
     }
-    
-    func search(for text: String, in session: PageSession?) {
-        guard let session else {
-            clearSearch()
-            return
-        }
 
+    func updateCurrentSession(_ session: PageSession?) {
+        guard isFindBarVisible, session !== currentSession else { return }
+        let text = searchText
+        reset()
         currentSession = session
-        searchText = text
-        isSearching = true
+        if !text.isEmpty { search(for: text) }
+    }
 
-        if text.isEmpty {
-            clearSearch()
+    func search(for text: String) {
+        guard isFindBarVisible, searchText != text else { return }
+        guard !text.isEmpty else { reset(); return }
+        cancelPendingSearch()
+        searchText = text
+        matchCount = 0
+        currentMatchIndex = 0
+        guard currentSession != nil else { return }
+        isSearching = true
+        pendingSearch = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+            self?.runSearch()
+        }
+    }
+
+    func findNext() { move(forward: true) }
+    func findPrevious() { move(forward: false) }
+
+    private func move(forward: Bool) {
+        guard let session = currentSession, !searchText.isEmpty else { return }
+        if pendingSearch != nil {
+            // Enter during the debounce interval searches the new text immediately.
+            pendingSearch?.cancel()
+            runSearch()
             return
         }
-
-        // Use JavaScript-based find functionality
-        session.findInPage(text) { [weak self] result in
-            DispatchQueue.main.async {
-                self?.isSearching = false
-                switch result {
-                case .success(let (matchCount, currentIndex)):
-                    self?.matchCount = matchCount
-                    self?.currentMatchIndex = currentIndex
-                case .failure:
-                    self?.matchCount = 0
-                    self?.currentMatchIndex = 0
-                }
-            }
+        if forward {
+            session.findNextInPage(completion: completion())
+        } else {
+            session.findPreviousInPage(completion: completion())
         }
     }
 
-    func findNext() {
-        guard let session = currentSession, !searchText.isEmpty else { return }
-        session.findNextInPage { [weak self] result in
-            DispatchQueue.main.async {
-                switch result {
-                case .success(let (matchCount, currentIndex)):
-                    self?.matchCount = matchCount
-                    self?.currentMatchIndex = currentIndex
-                case .failure:
-                    break
-                }
-            }
+    private func runSearch() {
+        pendingSearch = nil
+        guard let session = currentSession else { isSearching = false; return }
+        session.findInPage(searchText, completion: completion())
+    }
+
+    private func completion() -> PageSession.FindCompletion {
+        revision += 1
+        return { [weak self, revision] result in
+            guard let self, self.revision == revision else { return }
+            self.isSearching = false
+            let (count, index) = (try? result.get()) ?? (0, 0)
+            self.matchCount = count
+            self.currentMatchIndex = index
         }
     }
 
-    func findPrevious() {
-        guard let session = currentSession, !searchText.isEmpty else { return }
-        session.findPreviousInPage { [weak self] result in
-            DispatchQueue.main.async {
-                switch result {
-                case .success(let (matchCount, currentIndex)):
-                    self?.matchCount = matchCount
-                    self?.currentMatchIndex = currentIndex
-                case .failure:
-                    break
-                }
-            }
-        }
+    private func cancelPendingSearch() {
+        revision += 1
+        pendingSearch?.cancel()
+        pendingSearch = nil
     }
-    
-    func clearSearch() {
-        guard let session = currentSession else { return }
-        session.clearFindInPage()
+
+    private func reset() {
+        cancelPendingSearch()
+        if !searchText.isEmpty { currentSession?.clearFindInPage() }
         searchText = ""
         matchCount = 0
         currentMatchIndex = 0
-    }
-    
-    func updateCurrentSession(_ session: PageSession?) {
-        currentSession = session
-        if isFindBarVisible && !searchText.isEmpty {
-            // Re-search in the new tab
-            search(for: searchText, in: session)
-        }
+        isSearching = false
     }
 }

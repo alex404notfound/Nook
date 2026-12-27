@@ -242,6 +242,8 @@ struct NookApp: App {
             [webViewCoordinator, weak browserManager] windowId in
             // Only cleanup if browserManager still exists (it's captured weakly)
             if let browserManager = browserManager {
+                browserManager.cancelStartupWarming(for: windowId)
+                if browserManager.findManager.windowID == windowId { browserManager.findManager.hideFindBar() }
                 browserManager.sidebarPiPWindowClosing(windowId)
                 if browserManager.peekManager.windowId == windowId { browserManager.peekManager.dismissPeek() }
                 webViewCoordinator.cleanupWindow(windowId, tabs: browserManager.tabs)

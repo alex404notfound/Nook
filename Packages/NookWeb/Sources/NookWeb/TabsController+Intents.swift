@@ -425,6 +425,50 @@ extension TabsController {
         }
     }
 
+    #if os(macOS)
+    /// Clear leaves the selected tab and both split panes, including their whole trails, in place.
+    public func clearTabs(in spaceID: UUID, keeping: [UUID]) {
+        guard let owner = owner(ofSpace: spaceID) else { return }
+        let roots = tree(owner).tabsToClear(in: spaceID, keeping: keeping)
+        removeTrails(roots, from: owner, reason: .closed)
+    }
+
+    /// Clear and auto-archive share a tree edit. Keep separate undo and history entries for
+    /// each trail, just as if the roots had been removed one by one.
+    func removeTrails(_ roots: [UUID], from owner: Owner, reason: ArchiveReason) {
+        guard !roots.isEmpty else { return }
+        let plan = tree(owner).planClosingTrails(roots, guarded: device.guarded ?? [])
+        guard !plan.removal.isEmpty else { return }
+        moveSelectionOff(plan.removal.itemIDs)
+        guard perform(owner, "removeTrails", undoable: false, { $0.apply(plan.removal) }) != nil else { return }
+
+        for entry in plan.entries {
+            if case .main = owner {
+                var undo = Change()
+                for item in entry.items { undo.items[item.id] = .some(item) }
+                pushUndo(undo)
+            }
+            for item in entry.items { endSession(item.id) }
+        }
+        switch owner {
+        case .main:
+            let agent = agentSpaceID
+            let entries = plan.entries.filter { $0.section.spaceID != agent }
+            guard !entries.isEmpty else { return }
+            if reason != .auto {
+                device.closed = Array((device.closed + entries).suffix(DeviceState.closedLimit))
+                save()
+            }
+            if !isReadOnly {
+                archive.addTrails(entries.compactMap { ArchiveEntry(closed: $0, reason: reason) })
+                saveArchive()
+            }
+        case .privateWindow(let window):
+            window.privateClosed = Array((window.privateClosed + plan.entries).suffix(DeviceState.closedLimit))
+        }
+    }
+    #endif
+
     public func close(_ itemIDs: [UUID], archive: Bool = true) {
         grouped {
             // Move every window off the group once, so no member is selected just to be closed.
@@ -831,10 +875,24 @@ extension TabsController {
         page.unload()
     }
 
-    /// Unloads every page no window shows, except pages playing audio or in picture-in-picture.
+    #if os(macOS)
+    /// A window clone may own the camera or microphone even when the primary view does not.
+    public func isCapturingMedia(_ page: PageSession) -> Bool {
+        func captures(_ view: WKWebView) -> Bool {
+            view.cameraCaptureState != .none || view.microphoneCaptureState != .none
+        }
+        if let primary = page.primaryWebView, captures(primary) { return true }
+        return webViews?.allWebViews(for: page.itemID).contains { $0 !== page.primaryWebView && captures($0) } == true
+    }
+    #endif
+
+    /// The manual command includes inactive pins but leaves playback, calls and picture-in-picture alone.
     public func unloadAllHidden() {
         for page in sessions where !page.isUnloaded && !isOnScreen(page.itemID)
             && !page.hasPlayingAudio && !page.hasPiPActive {
+            #if os(macOS)
+            guard !page.hasActiveOrRecentAudio(), !isCapturingMedia(page) else { continue }
+            #endif
             page.unload()
         }
     }
